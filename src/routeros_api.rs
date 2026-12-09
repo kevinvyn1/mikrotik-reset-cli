@@ -462,18 +462,44 @@ impl RouterOsClient {
         Ok((0.0, 0.0))
     }
 
+    pub fn list_blocked_ips(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        let w = vec![
+            "/ip/firewall/filter/print".to_string(),
+            "=.proplist=comment,src-address".to_string(),
+        ];
+        if let Ok(r) = self.execute(&w) {
+            if chk_trap(&r).is_ok() {
+                for x in r {
+                    if x.reply == "!re" {
+                        let cmt = x.attrs.get("comment").cloned().unwrap_or_default();
+                        if let Some(ip) = cmt.strip_prefix("mc-block-") {
+                            if !ip.is_empty() && !out.contains(&ip.to_string()) {
+                                out.push(ip.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn set_client_blocked(&mut self, ip: &str, block: bool) -> Result<(), String> {
         let tag = format!("mc-block-{ip}");
         if block {
-            let w = vec![
-                "/ip/firewall/filter/add".to_string(),
-                "=chain=forward".to_string(),
-                format!("=src-address={ip}"),
-                "=action=drop".to_string(),
-                format!("=comment={tag}"),
-                "=place-before=0".to_string(),
-            ];
-            ignore_dup_err(chk_trap(&self.execute(&w)?))
+            for (ch, key) in [("forward", "src-address"), ("forward", "dst-address"), ("input", "src-address")] {
+                let w = vec![
+                    "/ip/firewall/filter/add".to_string(),
+                    format!("=chain={ch}"),
+                    format!("={key}={ip}"),
+                    "=action=drop".to_string(),
+                    format!("=comment={tag}"),
+                    "=place-before=0".to_string(),
+                ];
+                ignore_dup_err(chk_trap(&self.execute(&w)?))?;
+            }
+            Ok(())
         } else {
             let pw = vec![
                 "/ip/firewall/filter/print".to_string(),

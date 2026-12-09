@@ -2,7 +2,7 @@ use crate::auth::{has_account, register_local, verify_login};
 use crate::discovery::{discover_detailed, local_v4, FoundDevice};
 use crate::fx::{
     card, draw_liquid_bg, draw_logo, draw_snow, dropdown, ease_out, nav_pill, pro_btn, pulse_dot,
-    side_item, toast_bar, Palette, Theme, PAL_CHRISTMAS, PAL_DEFAULT, PAL_LIQUID, RAD, WIN_RAD,
+    side_item, toast_bar, Palette, Theme, PAL_CHRISTMAS, PAL_DEFAULT, PAL_LIQUID, RAD,
 };
 use crate::local_config::{load_local_config, reset_local_config, save_local_config, LocalConfig};
 use crate::routeros_api::RouterOsClient;
@@ -61,7 +61,6 @@ enum Msg {
 
 struct App {
     tab: Tab,
-    tab_at: Instant,
     ctab: CustomTab,
     theme: Theme,
     sb_collapsed: bool,
@@ -144,7 +143,6 @@ impl App {
         let (tx, rx) = mpsc::channel();
         Self {
             tab: Tab::Quick,
-            tab_at: Instant::now(),
             ctab: CustomTab::PortIp,
             theme: saved_theme,
             sb_collapsed: saved_sb,
@@ -216,7 +214,6 @@ impl App {
     fn set_tab(&mut self, t: Tab) {
         if self.tab != t {
             self.tab = t;
-            self.tab_at = Instant::now();
         }
     }
 
@@ -326,8 +323,6 @@ impl App {
 pub fn run_gui(cp: &Path, pr: &str, ek: Option<&str>) -> Result<(), String> {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_decorations(false)
-            .with_transparent(true)
             .with_resizable(true)
             .with_inner_size([940.0, 660.0])
             .with_min_inner_size([780.0, 560.0]),
@@ -359,11 +354,11 @@ pub fn run_gui(cp: &Path, pr: &str, ek: Option<&str>) -> Result<(), String> {
 fn apply_visuals(ctx: &egui::Context, pal: &Palette) {
     let mut v = egui::Visuals::dark();
     let r = Rounding::same(RAD);
-    v.window_fill = Color32::TRANSPARENT;
-    v.panel_fill = Color32::TRANSPARENT;
+    v.window_fill = pal.bg;
+    v.panel_fill = pal.bg;
     v.extreme_bg_color = pal.elev;
     v.window_stroke = Stroke::NONE;
-    v.window_rounding = Rounding::same(WIN_RAD);
+    v.window_rounding = r;
     v.widgets.noninteractive.bg_fill = pal.card;
     v.widgets.noninteractive.bg_stroke = Stroke::NONE;
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, pal.muted);
@@ -417,10 +412,6 @@ fn fmt_eta(secs: f64) -> String {
 }
 
 impl eframe::App for App {
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0.0, 0.0, 0.0, 0.0]
-    }
-
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(m) = self.rx.try_recv() {
             match m {
@@ -488,49 +479,24 @@ impl eframe::App for App {
         }
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(Color32::TRANSPARENT))
+            .frame(egui::Frame::none().fill(pal.bg))
             .show(ctx, |ui| {
                 let win_rect = ui.max_rect();
-                handle_window_resize(ctx, win_rect);
-                ui.painter().rect_filled(win_rect, Rounding::same(WIN_RAD), pal.bg);
                 draw_liquid_bg(ctx, ui.painter(), win_rect, self.theme == Theme::LiquidGlass);
                 draw_snow(ctx, ui.painter(), win_rect, xmas_t);
 
                 egui::Frame::none()
                     .fill(Color32::TRANSPARENT)
-                    .rounding(Rounding::same(WIN_RAD))
-                    .inner_margin(12.0)
+                    .inner_margin(14.0)
                     .show(ui, |ui| {
-                        let drag_bar = ui.horizontal(|ui| {
-                            ui.set_min_width(ui.available_width());
-                            if let Some((cpu, ram, up)) = &self.health {
-                                ui.label(
-                                    RichText::new(format!("CPU {cpu}%  |  RAM {ram}%  |  Uptime {up}"))
-                                        .size(11.5)
-                                        .color(pal.accent),
-                                );
-                            } else {
-                                ui.label(RichText::new("RouterOS Control").size(11.5).color(pal.muted));
-                            }
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if win_ctrl_btn(ui, 2, &pal) {
-                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                                }
-                                if win_ctrl_btn(ui, 1, &pal) {
-                                    let mx = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!mx));
-                                }
-                                if win_ctrl_btn(ui, 0, &pal) {
-                                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                                }
-                            });
-                        });
-                        let drag_resp = ui.interact(drag_bar.response.rect, egui::Id::new("win_drag"), Sense::drag());
-                        if drag_resp.dragged() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                        if let Some((cpu, ram, up)) = &self.health {
+                            ui.label(
+                                RichText::new(format!("CPU {cpu}%  |  RAM {ram}%  |  Uptime {up}"))
+                                    .size(11.5)
+                                    .color(pal.accent),
+                            );
+                            ui.add_space(6.0);
                         }
-
-                        ui.add_space(6.0);
 
                         if let Some(rel) = self.upd_info.clone() {
                             self.ui_update(ui, ctx, &rel, &pal);
@@ -558,15 +524,19 @@ impl eframe::App for App {
 
                                     ui.vertical(|ui| {
                                         ui.set_width(iw);
-                                        ui.horizontal(|ui| {
-                                            draw_logo(ui, 30.0, &pal, xmas);
-                                            if !self.sb_collapsed {
+                                        if self.sb_collapsed {
+                                            ui.vertical_centered(|ui| {
+                                                draw_logo(ui, 30.0, &pal, xmas);
+                                            });
+                                        } else {
+                                            ui.horizontal(|ui| {
+                                                draw_logo(ui, 30.0, &pal, xmas);
                                                 ui.vertical(|ui| {
                                                     ui.label(RichText::new("MIKROTIK").size(13.0).strong().color(pal.white));
                                                     ui.label(RichText::new(format!("v{}", current_version())).size(10.0).color(pal.muted));
                                                 });
-                                            }
-                                        });
+                                            });
+                                        }
 
                                         ui.add_space(6.0);
                                         let cl = if self.sb_collapsed { ">" } else { "<" };
@@ -626,12 +596,7 @@ impl eframe::App for App {
                                     });
                                 });
 
-                                let t_age = (self.tab_at.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0);
-                                let slide = (1.0 - ease_out(t_age)) * 12.0;
-                                if t_age < 1.0 {
-                                    ctx.request_repaint();
-                                }
-                                ui.add_space(10.0 + slide);
+                                ui.add_space(10.0);
 
                                 match self.tab {
                                     Tab::Quick => self.ui_quick(ui, ctx, &pal, xmas),
@@ -651,71 +616,34 @@ impl eframe::App for App {
                                         let st = if self.busy { "Memproses..." } else { "Log Aktivitas" };
                                         ui.label(RichText::new(st).color(pal.white).size(12.5).strong());
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if nav_pill(ui, "log_clr", false, "Clear", &pal, xmas) {
+                                                self.logs.clear();
+                                            }
+                                            if nav_pill(ui, "log_cpy", false, "Copy", &pal, xmas) {
+                                                ctx.copy_text(self.logs.join("\n"));
+                                                self.toast = "[OK] Log disalin.".to_string();
+                                                self.toast_at = Instant::now();
+                                            }
                                             let age = self.toast_at.elapsed().as_secs_f32();
                                             toast_bar(ui, &self.toast, age, &pal);
                                         });
                                     });
-                                    egui::ScrollArea::vertical().max_height(82.0).stick_to_bottom(true).show(ui, |ui| {
-                                        for ln in &self.logs {
-                                            ui.label(RichText::new(ln).color(pal.muted).size(11.5));
-                                        }
-                                    });
+                                    egui::ScrollArea::vertical()
+                                        .max_height(95.0)
+                                        .auto_shrink([false, false])
+                                        .stick_to_bottom(true)
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(ui.available_width());
+                                            for ln in &self.logs {
+                                                ui.add(egui::Label::new(RichText::new(ln).color(pal.muted).size(11.5)).wrap());
+                                            }
+                                        });
                                 });
                             });
                         });
                     });
             });
     }
-}
-
-fn handle_window_resize(ctx: &egui::Context, r: Rect) {
-    let m = 7.0;
-    let pos = ctx.input(|i| i.pointer.hover_pos());
-    let down = ctx.input(|i| i.pointer.primary_pressed());
-    if let Some(p) = pos {
-        let left = (p.x - r.left()).abs() < m;
-        let right = (r.right() - p.x).abs() < m;
-        let top = (p.y - r.top()).abs() < m;
-        let bot = (r.bottom() - p.y).abs() < m;
-        let dir = match (left, right, top, bot) {
-            (true, false, true, false) => Some((egui::ResizeDirection::NorthWest, egui::CursorIcon::ResizeNwSe)),
-            (false, true, true, false) => Some((egui::ResizeDirection::NorthEast, egui::CursorIcon::ResizeNeSw)),
-            (true, false, false, true) => Some((egui::ResizeDirection::SouthWest, egui::CursorIcon::ResizeNeSw)),
-            (false, true, false, true) => Some((egui::ResizeDirection::SouthEast, egui::CursorIcon::ResizeNwSe)),
-            (true, false, false, false) => Some((egui::ResizeDirection::West, egui::CursorIcon::ResizeHorizontal)),
-            (false, true, false, false) => Some((egui::ResizeDirection::East, egui::CursorIcon::ResizeHorizontal)),
-            (false, false, true, false) => Some((egui::ResizeDirection::North, egui::CursorIcon::ResizeVertical)),
-            (false, false, false, true) => Some((egui::ResizeDirection::South, egui::CursorIcon::ResizeVertical)),
-            _ => None,
-        };
-        if let Some((d, cur)) = dir {
-            ctx.set_cursor_icon(cur);
-            if down {
-                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(d));
-            }
-        }
-    }
-}
-
-fn win_ctrl_btn(ui: &mut egui::Ui, kind: u8, pal: &Palette) -> bool {
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(26.0, 22.0), Sense::click());
-    let bg = if resp.hovered() { pal.btn_h } else { pal.card };
-    ui.painter().rect_filled(r, Rounding::same(6.0), bg);
-    let c = r.center();
-    let st = Stroke::new(1.4, pal.white);
-    match kind {
-        0 => {
-            ui.painter().line_segment([Pos2::new(c.x - 4.5, c.y), Pos2::new(c.x + 4.5, c.y)], st);
-        }
-        1 => {
-            ui.painter().rect_stroke(Rect::from_center_size(c, Vec2::splat(8.0)), Rounding::same(1.5), st);
-        }
-        _ => {
-            ui.painter().line_segment([Pos2::new(c.x - 4.0, c.y - 4.0), Pos2::new(c.x + 4.0, c.y + 4.0)], st);
-            ui.painter().line_segment([Pos2::new(c.x + 4.0, c.y - 4.0), Pos2::new(c.x - 4.0, c.y + 4.0)], st);
-        }
-    }
-    resp.clicked()
 }
 
 impl App {
@@ -1147,13 +1075,18 @@ impl App {
 
             if !self.devs.is_empty() {
                 ui.add_space(6.0);
-                egui::ScrollArea::vertical().max_height(130.0).show(ui, |ui| {
-                    for (i, d) in self.devs.iter().enumerate() {
-                        if ui.selectable_label(self.sel_dev == i, RichText::new(d.label()).color(pal.white)).clicked() {
-                            self.sel_dev = i;
+                egui::ScrollArea::vertical()
+                    .min_scrolled_height(220.0)
+                    .max_height(260.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        for (i, d) in self.devs.iter().enumerate() {
+                            if ui.selectable_label(self.sel_dev == i, RichText::new(d.label()).color(pal.white).size(12.5)).clicked() {
+                                self.sel_dev = i;
+                            }
                         }
-                    }
-                });
+                    });
 
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -1308,6 +1241,16 @@ impl App {
                 }
                 ui.label(RichText::new(format!("{:.0}%", self.topo_zoom * 100.0)).color(pal.muted).size(11.5));
                 ui.checkbox(&mut self.topo_auto, RichText::new("Auto (5s)").color(pal.white));
+                if pro_btn(ui, "tp_adm", "Jadikan Client Admin", !self.busy, pal) {
+                    let (h, pt, tls, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.u.clone(), self.pw.clone());
+                    let cip = local_v4().map(|x| x.to_string());
+                    self.spawn(ctx, move |tx| {
+                        match connect_api(&h, pt, tls, &u, &pw).and_then(|mut c| c.enhance_internet(cip.as_deref())) {
+                            Ok(_) => { let _ = tx.send(Msg::Log("[OK] Client ini dijadikan Admin jaringan lokal (Priority 1).".to_string())); }
+                            Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); }
+                        }
+                    });
+                }
             });
 
             ui.add_space(6.0);
@@ -1331,6 +1274,7 @@ impl App {
                     }
                 }
                 let z = self.topo_zoom;
+                let now_t = ui.input(|i| i.time) as f32;
                 let p = ui.painter_at(canvas);
                 p.rect_filled(canvas, Rounding::same(RAD), pal.bg);
 
@@ -1353,11 +1297,14 @@ impl App {
                     let bcenter = origin + Vec2::new(bx, 0.0) + boff;
                     let brect = Rect::from_center_size(bcenter, Vec2::new(122.0 * z, 44.0 * z));
 
-                    let line_col = if br.disabled { Color32::from_rgb(135, 52, 52) } else { pal.btn_h };
-                    p.line_segment(
-                        [Pos2::new(root_rect.center().x, root_rect.bottom()), Pos2::new(brect.center().x, brect.top())],
-                        Stroke::new(1.6, line_col),
-                    );
+                    let bp0 = Pos2::new(root_rect.center().x, root_rect.bottom());
+                    let bp1 = Pos2::new(brect.center().x, brect.top());
+                    let line_col = if br.disabled { Color32::from_rgb(239, 68, 68) } else { pal.btn_h };
+                    p.line_segment([bp0, bp1], Stroke::new(1.8, line_col));
+                    if !br.disabled && br.up {
+                        let ft = (now_t * 0.65 + i as f32 * 0.21).fract();
+                        p.circle_filled(bp0.lerp(bp1, ft), (2.8 * z).max(1.5), pal.white);
+                    }
 
                     let nc = br.children.len().max(1);
                     let c_span = ((nc as f32 - 1.0) * 136.0 * z).max(0.0);
@@ -1367,10 +1314,14 @@ impl App {
                         let ncenter = bcenter + Vec2::new(nx, 92.0 * z) + noff;
                         let nrect = Rect::from_center_size(ncenter, Vec2::new(124.0 * z, 48.0 * z));
 
-                        p.line_segment(
-                            [Pos2::new(brect.center().x, brect.bottom()), Pos2::new(nrect.center().x, nrect.top())],
-                            Stroke::new(1.4, pal.muted),
-                        );
+                        let np0 = Pos2::new(brect.center().x, brect.bottom());
+                        let np1 = Pos2::new(nrect.center().x, nrect.top());
+                        let n_line = if nd.blocked || br.disabled { Color32::from_rgb(239, 68, 68) } else { pal.muted };
+                        p.line_segment([np0, np1], Stroke::new(1.5, n_line));
+                        if !nd.blocked && !br.disabled {
+                            let ft = (now_t * 0.8 + (i + j) as f32 * 0.17).fract();
+                            p.circle_filled(np0.lerp(np1, ft), (2.4 * z).max(1.3), pal.accent);
+                        }
 
                         if canvas.intersects(nrect) {
                             let nresp = ui.interact(nrect.intersect(canvas), egui::Id::new(&nd.id), Sense::click_and_drag());
@@ -1382,11 +1333,12 @@ impl App {
                             }
                         }
 
-                        let nbg = if nd.is_client { pal.btn_h } else { pal.elev };
-                        p.rect_filled(nrect, Rounding::same(RAD), nbg);
+                        let nbg = if nd.blocked { Color32::from_rgb(130, 32, 32) } else if nd.is_client { pal.btn_h } else { pal.elev };
+                        p.rect_filled(nrect, Rounding::same(RAD * z), nbg);
                         let ik = if nd.is_client { 2 } else if nd.is_mobile { 3 } else { 1 };
-                        draw_topo_icon(&p, nrect, ik, pal);
-                        draw_node_txt(&p, nrect, &nd.title, &nd.ip, pal, 28.0);
+                        let cp = p.with_clip_rect(nrect.intersect(canvas));
+                        draw_topo_icon(&cp, nrect, ik, z, pal);
+                        draw_node_txt(&cp, nrect, &nd.title, &nd.ip, z, pal);
                     }
 
                     if canvas.intersects(brect) {
@@ -1400,16 +1352,19 @@ impl App {
                         }
                     }
 
-                    let bbg = if br.disabled { pal.elev } else { pal.btn };
-                    p.rect_filled(brect, Rounding::same(RAD), bbg);
+                    let bbg = if br.disabled { Color32::from_rgb(130, 32, 32) } else { pal.btn };
+                    p.rect_filled(brect, Rounding::same(RAD * z), bbg);
                     let bst = if br.disabled { "MATI" } else if br.up { "UP" } else { "DOWN" };
-                    draw_topo_icon(&p, brect, 1, pal);
-                    draw_node_txt(&p, brect, &br.iface, bst, pal, 28.0);
+                    let cp = p.with_clip_rect(brect.intersect(canvas));
+                    draw_topo_icon(&cp, brect, 1, z, pal);
+                    draw_node_txt(&cp, brect, &br.iface, bst, z, pal);
                 }
 
-                p.rect_filled(root_rect, Rounding::same(RAD), pal.btn_a);
-                draw_topo_icon(&p, root_rect, 0, pal);
-                draw_node_txt(&p, root_rect, &t.root_title, &t.root_ip, pal, 30.0);
+                p.rect_filled(root_rect, Rounding::same(RAD * z), pal.btn_a);
+                let cp = p.with_clip_rect(root_rect.intersect(canvas));
+                draw_topo_icon(&cp, root_rect, 0, z, pal);
+                draw_node_txt(&cp, root_rect, &t.root_title, &t.root_ip, z, pal);
+                ctx.request_repaint();
 
                 if let Some(sel) = self.topo_sel.clone() {
                     ui.add_space(8.0);
@@ -1425,7 +1380,9 @@ impl App {
                                         let st = if br.disabled { "DISABLED (MATI)" } else if br.up { "UP" } else { "DOWN" };
                                         let traf = match &self.topo_traffic {
                                             Some((ifn, rx, tx)) if ifn == &br.iface => {
-                                                format!("  |  Rx: {rx:.2} Mbps  Tx: {tx:.2} Mbps")
+                                                let tot = rx + tx;
+                                                let load = if tot > 80.0 { "FULL" } else if tot > 25.0 { "PADAT" } else { "NORMAL" };
+                                                format!("  |  Rx {rx:.2} / Tx {tx:.2} Mbps ({load})")
                                             }
                                             _ => String::new(),
                                         };
@@ -1470,9 +1427,18 @@ impl App {
                                                 if pro_btn(ui, "tp_blk", "Putus Jalur", !self.busy, pal) {
                                                     let (h, pt, tls, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.u.clone(), self.pw.clone());
                                                     let ip = nd.ip.clone();
+                                                    if let Some(t) = &mut self.topo {
+                                                        for br in &mut t.branches {
+                                                            for c in &mut br.children {
+                                                                if c.ip == ip {
+                                                                    c.blocked = true;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
                                                     self.spawn(ctx, move |tx| {
                                                         match connect_api(&h, pt, tls, &u, &pw).and_then(|mut c| c.set_client_blocked(&ip, true)) {
-                                                            Ok(_) => { let _ = tx.send(Msg::Log(format!("[OK] Jalur {ip} diputus (drop)."))); }
+                                                            Ok(_) => { let _ = tx.send(Msg::Log(format!("[OK] Jalur {ip} diputus dari network."))); }
                                                             Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); }
                                                         }
                                                     });
@@ -1480,6 +1446,15 @@ impl App {
                                                 if pro_btn(ui, "tp_unb", "Sambung", !self.busy, pal) {
                                                     let (h, pt, tls, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.u.clone(), self.pw.clone());
                                                     let ip = nd.ip.clone();
+                                                    if let Some(t) = &mut self.topo {
+                                                        for br in &mut t.branches {
+                                                            for c in &mut br.children {
+                                                                if c.ip == ip {
+                                                                    c.blocked = false;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
                                                     self.spawn(ctx, move |tx| {
                                                         match connect_api(&h, pt, tls, &u, &pw).and_then(|mut c| c.set_client_blocked(&ip, false)) {
                                                             Ok(_) => { let _ = tx.send(Msg::Log(format!("[OK] Jalur {ip} disambung kembali."))); }
@@ -1501,41 +1476,42 @@ impl App {
     }
 }
 
-fn draw_topo_icon(p: &egui::Painter, r: Rect, kind: u8, pal: &Palette) {
-    let cx = r.left() + 14.0;
+fn draw_topo_icon(p: &egui::Painter, r: Rect, kind: u8, z: f32, pal: &Palette) {
+    let cx = r.left() + 14.0 * z;
     let cy = r.center().y;
     match kind {
         0 => {
-            let box_r = Rect::from_center_size(Pos2::new(cx, cy + 2.0), Vec2::new(14.0, 9.0));
-            p.rect_filled(box_r, Rounding::same(2.0), pal.white);
-            p.line_segment([Pos2::new(cx - 4.0, cy - 2.0), Pos2::new(cx - 4.0, cy - 8.0)], Stroke::new(1.5, pal.white));
-            p.line_segment([Pos2::new(cx + 4.0, cy - 2.0), Pos2::new(cx + 4.0, cy - 8.0)], Stroke::new(1.5, pal.white));
+            let box_r = Rect::from_center_size(Pos2::new(cx, cy + 2.0 * z), Vec2::new(14.0 * z, 9.0 * z));
+            p.rect_filled(box_r, Rounding::same(2.0 * z), pal.white);
+            p.line_segment([Pos2::new(cx - 4.0 * z, cy - 2.0 * z), Pos2::new(cx - 4.0 * z, cy - 8.0 * z)], Stroke::new(1.5 * z, pal.white));
+            p.line_segment([Pos2::new(cx + 4.0 * z, cy - 2.0 * z), Pos2::new(cx + 4.0 * z, cy - 8.0 * z)], Stroke::new(1.5 * z, pal.white));
         }
         1 => {
-            let box_r = Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(14.0, 8.0));
-            p.rect_filled(box_r, Rounding::same(2.0), pal.white);
+            let box_r = Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(14.0 * z, 8.0 * z));
+            p.rect_filled(box_r, Rounding::same(2.0 * z), pal.white);
             for dx in [-4.0, 0.0, 4.0] {
-                p.circle_filled(Pos2::new(cx + dx, cy), 1.2, pal.card);
+                p.circle_filled(Pos2::new(cx + dx * z, cy), (1.2 * z).max(0.8), pal.card);
             }
         }
         2 => {
-            let scr = Rect::from_center_size(Pos2::new(cx, cy - 2.0), Vec2::new(13.0, 9.0));
-            p.rect_filled(scr, Rounding::same(2.0), pal.white);
-            p.line_segment([Pos2::new(cx - 4.0, cy + 5.0), Pos2::new(cx + 4.0, cy + 5.0)], Stroke::new(1.6, pal.white));
+            let scr = Rect::from_center_size(Pos2::new(cx, cy - 2.0 * z), Vec2::new(13.0 * z, 9.0 * z));
+            p.rect_filled(scr, Rounding::same(2.0 * z), pal.white);
+            p.line_segment([Pos2::new(cx - 4.0 * z, cy + 5.0 * z), Pos2::new(cx + 4.0 * z, cy + 5.0 * z)], Stroke::new(1.6 * z, pal.white));
         }
         _ => {
-            let ph = Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(8.0, 14.0));
-            p.rect_filled(ph, Rounding::same(2.0), pal.white);
-            p.circle_filled(Pos2::new(cx, cy + 4.5), 1.0, pal.card);
+            let ph = Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(8.0 * z, 14.0 * z));
+            p.rect_filled(ph, Rounding::same(2.0 * z), pal.white);
+            p.circle_filled(Pos2::new(cx, cy + 4.5 * z), (1.0 * z).max(0.6), pal.card);
         }
     }
 }
 
-fn draw_node_txt(p: &egui::Painter, r: Rect, title: &str, sub: &str, pal: &Palette, x_off: f32) {
-    let tg = p.layout_no_wrap(title.to_string(), egui::FontId::proportional(11.5), pal.white);
-    let sg = p.layout_no_wrap(sub.to_string(), egui::FontId::proportional(10.0), pal.muted);
-    p.galley(Pos2::new(r.left() + x_off, r.top() + 7.0), tg, pal.white);
-    p.galley(Pos2::new(r.left() + x_off, r.top() + 23.0), sg, pal.muted);
+fn draw_node_txt(p: &egui::Painter, r: Rect, title: &str, sub: &str, z: f32, pal: &Palette) {
+    let x_off = 28.0 * z;
+    let tg = p.layout_no_wrap(title.to_string(), egui::FontId::proportional((11.5 * z).max(6.5)), pal.white);
+    let sg = p.layout_no_wrap(sub.to_string(), egui::FontId::proportional((10.0 * z).max(5.5)), pal.muted);
+    p.galley(Pos2::new(r.left() + x_off, r.top() + 7.0 * z), tg, pal.white);
+    p.galley(Pos2::new(r.left() + x_off, r.top() + 23.0 * z), sg, pal.muted);
 }
 
 fn metric_box(ui: &mut egui::Ui, lbl: &str, val: &str, w: f32, pal: &Palette) {

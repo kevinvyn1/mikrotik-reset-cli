@@ -94,6 +94,7 @@ fn build_from_router(c: &mut RouterOsClient, host: &str) -> Result<TopoTree, Str
     let arps = c.list_arp_entries().unwrap_or_default();
     let leases = c.list_dhcp_leases_full().unwrap_or_default();
     let wclients = c.list_wireless_clients();
+    let blocked_ips = c.list_blocked_ips();
 
     let mut lease_by_ip: HashMap<String, (String, String)> = HashMap::new();
     let mut lease_by_mac: HashMap<String, (String, String)> = HashMap::new();
@@ -155,7 +156,7 @@ fn build_from_router(c: &mut RouterOsClient, host: &str) -> Result<TopoTree, Str
             iface: key,
             is_client: !my_ip.is_empty() && ip == my_ip,
             is_mobile: true,
-            blocked: false,
+            blocked: blocked_ips.contains(&ip),
         });
     }
 
@@ -188,7 +189,7 @@ fn build_from_router(c: &mut RouterOsClient, host: &str) -> Result<TopoTree, Str
             iface: key,
             is_client: !my_ip.is_empty() && ip == my_ip,
             is_mobile: mob,
-            blocked: false,
+            blocked: blocked_ips.contains(&ip),
         });
     }
 
@@ -229,7 +230,33 @@ fn build_from_router(c: &mut RouterOsClient, host: &str) -> Result<TopoTree, Str
                 iface: key,
                 is_client: is_c,
                 is_mobile: mob,
-                blocked: false,
+                blocked: blocked_ips.contains(&ip),
+            });
+        }
+    }
+
+    for bip in blocked_ips {
+        let already = bmap.values().any(|b| b.children.iter().any(|n| n.ip == bip));
+        if !already {
+            let br = bmap.entry("bridge-lan".to_string()).or_insert_with(|| TopoBranch {
+                iface_id: String::new(),
+                iface: "bridge-lan".to_string(),
+                up: true,
+                disabled: false,
+                children: Vec::new(),
+            });
+            let (mac, hn) = lease_by_ip.get(&bip).cloned().unwrap_or_default();
+            br.children.push(TopoNode {
+                id: format!("blk:{bip}"),
+                title: if hn.is_empty() { bip.clone() } else { hn.clone() },
+                ip: bip,
+                mac,
+                hostname: hn,
+                kind: "Blocked Client".to_string(),
+                iface: "bridge-lan".to_string(),
+                is_client: false,
+                is_mobile: false,
+                blocked: true,
             });
         }
     }

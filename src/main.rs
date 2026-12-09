@@ -5,6 +5,7 @@ mod local_config;
 mod md5;
 mod routeros_api;
 mod ui;
+mod updater;
 
 use audit_log::write_audit_log;
 use discovery::{discover_detailed, discover_local_mikrotiks, FoundDevice};
@@ -455,6 +456,7 @@ fn exec_host(
 }
 
 fn main() {
+    updater::cleanup_old_exe();
     if let Err(e) = run() {
         eprintln!("Error: {e}");
         process::exit(1);

@@ -1,6 +1,7 @@
 use crate::discovery::{discover_detailed, FoundDevice};
 use crate::local_config::{load_local_config, reset_local_config, save_local_config, LocalConfig};
 use crate::routeros_api::RouterOsClient;
+use crate::updater::{check_latest_release, current_version, download_and_apply_update, ReleaseInfo};
 use eframe::egui::{self, Color32, RichText, Stroke};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -36,6 +37,9 @@ enum Msg {
     Log(String),
     Ports(Vec<(String, String, bool)>),
     Scan(Vec<FoundDevice>),
+    UpdateAvailable(ReleaseInfo),
+    UpdateProgress(usize, Option<usize>),
+    UpdateError(String),
     Done,
 }
 
@@ -74,6 +78,11 @@ struct App {
     rst_txt: String,
     logs: Vec<String>,
     busy: bool,
+    upd_info: Option<ReleaseInfo>,
+    upd_got: usize,
+    upd_tot: Option<usize>,
+    upd_err: Option<String>,
+    upd_started: bool,
     rx: Receiver<Msg>,
     tx: Sender<Msg>,
 }
@@ -118,8 +127,13 @@ impl App {
             sel_dev: 0,
             rst_step: 0,
             rst_txt: String::new(),
-            logs: vec!["Siap.".to_string()],
+            logs: vec![format!("v{} siap.", current_version())],
             busy: false,
+            upd_info: None,
+            upd_got: 0,
+            upd_tot: None,
+            upd_err: None,
+            upd_started: false,
             rx,
             tx,
         }
@@ -166,7 +180,16 @@ pub fn run_gui(cp: &Path, pr: &str, ek: Option<&str>) -> Result<(), String> {
         opts,
         Box::new(move |cc| {
             setup_style(&cc.egui_ctx);
-            Ok(Box::new(App::new(cp, pr, ek)))
+            let app = App::new(cp, pr, ek);
+            let tx = app.tx.clone();
+            let c = cc.egui_ctx.clone();
+            thread::spawn(move || {
+                if let Ok(Some(rel)) = check_latest_release() {
+                    let _ = tx.send(Msg::UpdateAvailable(rel));
+                    c.request_repaint();
+                }
+            });
+            Ok(Box::new(app))
         }),
     )
     .map_err(|e| format!("GUI error: {e}"))
@@ -253,8 +276,80 @@ impl eframe::App for App {
                     self.sel_dev = 0;
                     self.rst_step = 0;
                 }
+                Msg::UpdateAvailable(rel) => {
+                    self.upd_info = Some(rel);
+                    self.upd_err = None;
+                }
+                Msg::UpdateProgress(got, tot) => {
+                    self.upd_got = got;
+                    self.upd_tot = tot;
+                }
+                Msg::UpdateError(e) => {
+                    self.upd_err = Some(e);
+                    self.upd_started = false;
+                }
                 Msg::Done => self.busy = false,
             }
+        }
+
+        if let Some(rel) = self.upd_info.clone() {
+            if !self.upd_started && self.upd_err.is_none() {
+                self.upd_started = true;
+                let tx = self.tx.clone();
+                let c = ctx.clone();
+                let url = rel.url.clone();
+                thread::spawn(move || {
+                    let res = download_and_apply_update(&url, |got, tot| {
+                        let _ = tx.send(Msg::UpdateProgress(got, tot));
+                        c.request_repaint();
+                    });
+                    if let Err(e) = res {
+                        let _ = tx.send(Msg::UpdateError(e));
+                        c.request_repaint();
+                    }
+                });
+            }
+
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none().fill(BG).inner_margin(28.0))
+                .show(ctx, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(90.0);
+                        card().show(ui, |ui| {
+                            ui.set_min_width(420.0);
+                            ui.label(RichText::new("UPDATE WAJIB").size(20.0).strong().color(WHITE));
+                            ui.label(
+                                RichText::new(format!("Versi baru {} tersedia (saat ini v{})", rel.tag, current_version()))
+                                    .size(13.0)
+                                    .color(MUTED),
+                            );
+                            ui.add_space(14.0);
+                            let mb_got = self.upd_got as f64 / 1_048_576.0;
+                            if let Some(tot) = self.upd_tot {
+                                let frac = (self.upd_got as f32 / tot.max(1) as f32).clamp(0.0, 1.0);
+                                let mb_tot = tot as f64 / 1_048_576.0;
+                                ui.add(
+                                    egui::ProgressBar::new(frac)
+                                        .fill(BTN_A)
+                                        .text(RichText::new(format!("{mb_got:.2} / {mb_tot:.2} MB")).color(WHITE)),
+                                );
+                            } else {
+                                ui.label(RichText::new(format!("Mengunduh... {mb_got:.2} MB")).color(WHITE));
+                            }
+                            ui.add_space(10.0);
+                            if let Some(err) = &self.upd_err {
+                                ui.label(RichText::new(format!("[ERR] {err}")).color(MUTED));
+                                ui.add_space(8.0);
+                                if pri_btn(ui, "Coba Lagi", true) {
+                                    self.upd_err = None;
+                                }
+                            } else {
+                                ui.label(RichText::new("Mengunduh & restart otomatis...").size(12.0).color(MUTED));
+                            }
+                        });
+                    });
+                });
+            return;
         }
 
         egui::CentralPanel::default()

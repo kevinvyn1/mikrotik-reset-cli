@@ -5,6 +5,7 @@ use crate::fx::{
     side_item, toast_bar, Palette, Theme, PAL_CHRISTMAS, PAL_DEFAULT, PAL_LIQUID, RAD,
 };
 use crate::local_config::{load_local_config, reset_local_config, save_local_config, LocalConfig};
+use crate::router_only::{detect_default_gateway, router_only_block, router_only_enhance};
 use crate::routeros_api::RouterOsClient;
 use crate::speedtest::{run_real_speedtest, SpeedResult};
 use crate::topology::{fetch_live_topology, TopoBranch, TopoNode, TopoTree};
@@ -67,6 +68,7 @@ struct App {
     h: String,
     pt: String,
     tls: bool,
+    router_only: bool,
     u: String,
     pw: String,
     wan: String,
@@ -146,9 +148,13 @@ impl App {
             ctab: CustomTab::PortIp,
             theme: saved_theme,
             sb_collapsed: saved_sb,
-            h: cfg.host.unwrap_or_else(|| "192.168.88.1".to_string()),
+            h: cfg
+                .host
+                .or_else(detect_default_gateway)
+                .unwrap_or_else(|| "192.168.1.1".to_string()),
             pt,
             tls,
+            router_only: false,
             u: cfg.user.unwrap_or_else(|| "admin".to_string()),
             pw: String::new(),
             wan: "ether1".to_string(),
@@ -306,9 +312,9 @@ impl App {
 
     fn trigger_topo_refresh(&mut self, ctx: &egui::Context) {
         self.topo_tried = true;
-        let (h, pt, tls, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.u.clone(), self.pw.clone());
+        let (h, pt, tls, ro, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.router_only, self.u.clone(), self.pw.clone());
         self.topo_last = Instant::now();
-        self.spawn(ctx, move |tx| match fetch_live_topology(&h, pt, tls, &u, &pw) {
+        self.spawn(ctx, move |tx| match fetch_live_topology(&h, pt, tls, ro, &u, &pw) {
             Ok(t) => {
                 let _ = tx.send(Msg::Log(format!("[OK] Topologi dimuat ({} cabang).", t.branches.len())));
                 let _ = tx.send(Msg::Topo(t));
@@ -614,6 +620,7 @@ impl eframe::App for App {
                                         if ui.checkbox(&mut self.tls, RichText::new("TLS").color(pal.white).size(12.0)).changed() {
                                             self.pt = if self.tls { "8729" } else { "8728" }.to_string();
                                         }
+                                        ui.checkbox(&mut self.router_only, RichText::new("Router Only").color(pal.white).size(12.0));
                                         ui.label(RichText::new("User").color(pal.muted).size(12.0));
                                         ui.add(egui::TextEdit::singleline(&mut self.u).desired_width(78.0));
                                         ui.label(RichText::new("Pass").color(pal.muted).size(12.0));
@@ -1279,19 +1286,26 @@ impl App {
             );
             ui.add_space(10.0);
             if pro_btn(ui, "en_go", "Optimize & Prioritaskan Client Ini", !self.busy, pal) {
-                let (h, pt, tls, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.u.clone(), self.pw.clone());
+                let (h, pt, tls, ro, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.router_only, self.u.clone(), self.pw.clone());
                 let cip = local_v4().map(|x| x.to_string());
                 self.spawn(ctx, move |tx| {
-                    let mut c = match connect_api(&h, pt, tls, &u, &pw) {
-                        Ok(x) => x,
-                        Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); return; }
-                    };
-                    match c.enhance_internet(cip.as_deref()) {
+                    if !ro {
+                        if let Ok(mut c) = connect_api(&h, pt, tls, &u, &pw) {
+                            if let Ok(steps) = c.enhance_internet(cip.as_deref()) {
+                                for st in steps {
+                                    let _ = tx.send(Msg::Log(format!(" - {st}")));
+                                }
+                                let _ = tx.send(Msg::Log("[OK] Enchanted Internet diterapkan.".to_string()));
+                                return;
+                            }
+                        }
+                    }
+                    match router_only_enhance(&h, &u) {
                         Ok(steps) => {
                             for st in steps {
                                 let _ = tx.send(Msg::Log(format!(" - {st}")));
                             }
-                            let _ = tx.send(Msg::Log("[OK] Enchanted Internet diterapkan.".to_string()));
+                            let _ = tx.send(Msg::Log("[OK] Optimasi Router Only selesai.".to_string()));
                         }
                         Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); }
                     }
@@ -1467,14 +1481,14 @@ impl App {
                                             if !br.iface_id.is_empty() {
                                                 let lbl = if br.disabled { "Nyalakan Jalur" } else { "Matikan Jalur" };
                                                 if pro_btn(ui, "tp_btog", lbl, !self.busy, pal) {
-                                                    let (h, pt, tls, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.u.clone(), self.pw.clone());
+                                                    let (h, pt, tls, ro, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.router_only, self.u.clone(), self.pw.clone());
                                                     let (iid, nm, en) = (br.iface_id.clone(), br.iface.clone(), br.disabled);
                                                     self.spawn(ctx, move |tx| {
                                                         match connect_api(&h, pt, tls, &u, &pw).and_then(|mut c| c.set_interface_enabled(&iid, en)) {
                                                             Ok(_) => {
                                                                 let act = if en { "dinyalakan" } else { "dimatikan" };
                                                                 let _ = tx.send(Msg::Log(format!("[OK] Jalur {nm} {act}.")));
-                                                                if let Ok(nt) = fetch_live_topology(&h, pt, tls, &u, &pw) {
+                                                                if let Ok(nt) = fetch_live_topology(&h, pt, tls, ro, &u, &pw) {
                                                                     let _ = tx.send(Msg::Topo(nt));
                                                                 }
                                                             }
@@ -1501,7 +1515,7 @@ impl App {
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                             if !nd.ip.is_empty() {
                                                 if pro_btn(ui, "tp_blk", "Putus Jalur", !self.busy, pal) {
-                                                    let (h, pt, tls, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.u.clone(), self.pw.clone());
+                                                    let (h, pt, tls, ro, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.router_only, self.u.clone(), self.pw.clone());
                                                     let ip = nd.ip.clone();
                                                     if let Some(t) = &mut self.topo {
                                                         for br in &mut t.branches {
@@ -1513,14 +1527,22 @@ impl App {
                                                         }
                                                     }
                                                     self.spawn(ctx, move |tx| {
-                                                        match connect_api(&h, pt, tls, &u, &pw).and_then(|mut c| c.set_client_blocked(&ip, true)) {
-                                                            Ok(_) => { let _ = tx.send(Msg::Log(format!("[OK] Jalur {ip} diputus dari network."))); }
+                                                        if !ro {
+                                                            if let Ok(mut c) = connect_api(&h, pt, tls, &u, &pw) {
+                                                                if c.set_client_blocked(&ip, true).is_ok() {
+                                                                    let _ = tx.send(Msg::Log(format!("[OK] Jalur {ip} diputus dari MikroTik.")));
+                                                                    return;
+                                                                }
+                                                            }
+                                                        }
+                                                        match router_only_block(&h, &u, &ip, true) {
+                                                            Ok(msg) => { let _ = tx.send(Msg::Log(format!("[OK] {msg}"))); }
                                                             Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); }
                                                         }
                                                     });
                                                 }
                                                 if pro_btn(ui, "tp_unb", "Sambung", !self.busy, pal) {
-                                                    let (h, pt, tls, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.u.clone(), self.pw.clone());
+                                                    let (h, pt, tls, ro, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.router_only, self.u.clone(), self.pw.clone());
                                                     let ip = nd.ip.clone();
                                                     if let Some(t) = &mut self.topo {
                                                         for br in &mut t.branches {
@@ -1532,8 +1554,16 @@ impl App {
                                                         }
                                                     }
                                                     self.spawn(ctx, move |tx| {
-                                                        match connect_api(&h, pt, tls, &u, &pw).and_then(|mut c| c.set_client_blocked(&ip, false)) {
-                                                            Ok(_) => { let _ = tx.send(Msg::Log(format!("[OK] Jalur {ip} disambung kembali."))); }
+                                                        if !ro {
+                                                            if let Ok(mut c) = connect_api(&h, pt, tls, &u, &pw) {
+                                                                if c.set_client_blocked(&ip, false).is_ok() {
+                                                                    let _ = tx.send(Msg::Log(format!("[OK] Jalur {ip} disambung kembali.")));
+                                                                    return;
+                                                                }
+                                                            }
+                                                        }
+                                                        match router_only_block(&h, &u, &ip, false) {
+                                                            Ok(msg) => { let _ = tx.send(Msg::Log(format!("[OK] {msg}"))); }
                                                             Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); }
                                                         }
                                                     });

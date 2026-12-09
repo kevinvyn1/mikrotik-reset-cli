@@ -7,6 +7,7 @@ mod fx;
 mod gui;
 mod local_config;
 mod md5;
+mod router_only;
 mod routeros_api;
 mod speedtest;
 mod topology;

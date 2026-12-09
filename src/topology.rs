@@ -1,4 +1,5 @@
 use crate::discovery::{classify_device, discover_detailed, local_v4, DeviceKind};
+use crate::router_only::{detect_default_gateway, probe_router_banner};
 use crate::routeros_api::RouterOsClient;
 use std::collections::{BTreeMap, HashMap};
 use std::process::Command;
@@ -56,23 +57,29 @@ pub fn fetch_live_topology(
     host: &str,
     pt: u16,
     tls: bool,
+    router_only: bool,
     u: &str,
     pw: &str,
 ) -> Result<TopoTree, String> {
-    if let Ok(mut c) = RouterOsClient::connect_hybrid(host, pt, 3, tls, true, u, pw) {
-        return build_from_router(&mut c, host);
+    if !router_only {
+        if let Ok(mut c) = RouterOsClient::connect_hybrid(host, pt, 2, tls, true, u, pw) {
+            return build_from_router(&mut c, host);
+        }
     }
 
-    let ds = discover_detailed(host, pt, 2, tls, tls, u, pw);
-    for d in &ds {
-        if d.api || d.tls || d.web || d.telnet {
-            if let Ok(mut c) = RouterOsClient::connect_hybrid(&d.ip, pt, 2, tls, true, u, pw) {
-                return build_from_router(&mut c, &d.ip);
+    let gw = detect_default_gateway().unwrap_or_else(|| host.to_string());
+    let ds = discover_detailed(&gw, pt, 2, tls, tls, u, pw);
+    if !router_only {
+        for d in &ds {
+            if d.api || d.tls || d.web || d.telnet {
+                if let Ok(mut c) = RouterOsClient::connect_hybrid(&d.ip, pt, 2, tls, true, u, pw) {
+                    return build_from_router(&mut c, &d.ip);
+                }
             }
         }
     }
 
-    Ok(build_local_fallback(host, &ds))
+    Ok(build_local_fallback(&gw, &ds))
 }
 
 fn build_from_router(c: &mut RouterOsClient, host: &str) -> Result<TopoTree, String> {
@@ -330,13 +337,14 @@ fn build_local_fallback(host: &str, ds: &[crate::discovery::FoundDevice]) -> Top
         });
     }
 
+    let banner = probe_router_banner(host);
     TopoTree {
-        root_title: "Local Network (ARP/Scan)".to_string(),
+        root_title: banner,
         root_ip: host.to_string(),
         client_ip: my_ip,
         branches: vec![TopoBranch {
             iface_id: String::new(),
-            iface: "local-lan".to_string(),
+            iface: "lan".to_string(),
             up: true,
             disabled: false,
             children,

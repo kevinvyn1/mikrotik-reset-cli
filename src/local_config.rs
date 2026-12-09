@@ -4,7 +4,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-const ENC_PREFIX: &str = "ENC:v1:";
+const PFX: &str = "ENC:v1:";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LocalConfig {
@@ -18,147 +18,139 @@ pub fn default_config_path() -> PathBuf {
     PathBuf::from("mikrotik-reset.local.conf")
 }
 
-fn xor_keystream(data: &[u8], key: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len());
-    let mut counter: u32 = 0;
-    let mut offset = 0;
-    while offset < data.len() {
-        let mut seed = Vec::with_capacity(key.len() + 4);
-        seed.extend_from_slice(key.as_bytes());
-        seed.extend_from_slice(&counter.to_le_bytes());
-        let block = md5_bytes(&seed);
-        for &k in &block {
-            if offset >= data.len() {
+fn xor_ks(d: &[u8], k: &str) -> Vec<u8> {
+    let mut o = Vec::with_capacity(d.len());
+    let mut ctr: u32 = 0;
+    let mut off = 0;
+    while off < d.len() {
+        let mut s = Vec::with_capacity(k.len() + 4);
+        s.extend_from_slice(k.as_bytes());
+        s.extend_from_slice(&ctr.to_le_bytes());
+        let blk = md5_bytes(&s);
+        for &b in &blk {
+            if off >= d.len() {
                 break;
             }
-            out.push(data[offset] ^ k);
-            offset += 1;
+            o.push(d[off] ^ b);
+            off += 1;
         }
-        counter = counter.wrapping_add(1);
+        ctr = ctr.wrapping_add(1);
     }
-    out
+    o
 }
 
-fn encrypt_text(plain: &str, key: &str) -> String {
-    let cipher = xor_keystream(plain.as_bytes(), key);
-    let mut hex = String::with_capacity(ENC_PREFIX.len() + cipher.len() * 2);
-    hex.push_str(ENC_PREFIX);
-    for b in cipher {
-        hex.push_str(&format!("{b:02x}"));
+fn enc_txt(txt: &str, k: &str) -> String {
+    let c = xor_ks(txt.as_bytes(), k);
+    let mut hx = String::with_capacity(PFX.len() + c.len() * 2);
+    hx.push_str(PFX);
+    for b in c {
+        hx.push_str(&format!("{b:02x}"));
     }
-    hex
+    hx
 }
 
-fn decrypt_text(raw: &str, key: Option<&str>) -> io::Result<String> {
-    let trimmed = raw.trim();
-    if let Some(hex_part) = trimmed.strip_prefix(ENC_PREFIX) {
-        let k = key.ok_or_else(|| {
+fn dec_txt(raw: &str, k: Option<&str>) -> io::Result<String> {
+    let t = raw.trim();
+    if let Some(hx) = t.strip_prefix(PFX) {
+        let key = k.ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "Config lokal terenkripsi; berikan --encrypt-key untuk membukanya",
             )
         })?;
-        let cipher = decode_hex(hex_part)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let plain = xor_keystream(&cipher, k);
-        String::from_utf8(plain)
+        let c = decode_hex(hx).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let p = xor_ks(&c, key);
+        String::from_utf8(p)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Kunci dekripsi salah atau data rusak"))
     } else {
         Ok(raw.to_string())
     }
 }
 
-pub fn load_all_profiles(
-    path: &Path,
-    encrypt_key: Option<&str>,
-) -> io::Result<BTreeMap<String, LocalConfig>> {
-    if !path.exists() {
+pub fn load_all_profiles(p: &Path, k: Option<&str>) -> io::Result<BTreeMap<String, LocalConfig>> {
+    if !p.exists() {
         return Ok(BTreeMap::new());
     }
-    let raw = fs::read_to_string(path)?;
-    let content = decrypt_text(&raw, encrypt_key)?;
+    let raw = fs::read_to_string(p)?;
+    let txt = dec_txt(&raw, k)?;
 
-    let mut profiles: BTreeMap<String, LocalConfig> = BTreeMap::new();
-    let mut current_profile = "default".to_string();
+    let mut m: BTreeMap<String, LocalConfig> = BTreeMap::new();
+    let mut cur = "default".to_string();
 
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+    for ln in txt.lines() {
+        let t = ln.trim();
+        if t.is_empty() || t.starts_with('#') {
             continue;
         }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() > 2 {
-            current_profile = trimmed[1..trimmed.len() - 1].trim().to_string();
-            profiles.entry(current_profile.clone()).or_default();
+        if t.starts_with('[') && t.ends_with(']') && t.len() > 2 {
+            cur = t[1..t.len() - 1].trim().to_string();
+            m.entry(cur.clone()).or_default();
             continue;
         }
-        if let Some((k, v)) = trimmed.split_once('=') {
-            let key = k.trim();
-            let val = v.trim();
-            if val.is_empty() {
+        if let Some((a, b)) = t.split_once('=') {
+            let ky = a.trim();
+            let vl = b.trim();
+            if vl.is_empty() {
                 continue;
             }
-            let cfg = profiles.entry(current_profile.clone()).or_default();
-            match key {
-                "host" => cfg.host = Some(val.to_string()),
-                "port" => cfg.port = val.parse::<u16>().ok(),
-                "user" => cfg.user = Some(val.to_string()),
-                "tls" => cfg.tls = Some(matches!(val, "true" | "1" | "yes")),
+            let cfg = m.entry(cur.clone()).or_default();
+            match ky {
+                "host" => cfg.host = Some(vl.to_string()),
+                "port" => cfg.port = vl.parse::<u16>().ok(),
+                "user" => cfg.user = Some(vl.to_string()),
+                "tls" => cfg.tls = Some(matches!(vl, "true" | "1" | "yes")),
                 _ => {}
             }
         }
     }
-    Ok(profiles)
+    Ok(m)
 }
 
-pub fn load_local_config(
-    path: &Path,
-    profile: &str,
-    encrypt_key: Option<&str>,
-) -> io::Result<LocalConfig> {
-    let profiles = load_all_profiles(path, encrypt_key)?;
-    Ok(profiles.get(profile).cloned().unwrap_or_default())
+pub fn load_local_config(p: &Path, pr: &str, k: Option<&str>) -> io::Result<LocalConfig> {
+    let m = load_all_profiles(p, k)?;
+    Ok(m.get(pr).cloned().unwrap_or_default())
 }
 
 pub fn save_local_config(
-    path: &Path,
-    profile: &str,
+    p: &Path,
+    pr: &str,
     cfg: &LocalConfig,
-    encrypt_key: Option<&str>,
+    k: Option<&str>,
 ) -> io::Result<()> {
-    let mut profiles = if path.exists() {
-        load_all_profiles(path, encrypt_key)?
+    let mut m = if p.exists() {
+        load_all_profiles(p, k)?
     } else {
         BTreeMap::new()
     };
-    profiles.insert(profile.to_string(), cfg.clone());
+    m.insert(pr.to_string(), cfg.clone());
 
-    let mut out = String::from("# Local configuration for mikrotik-reset\n");
-    for (name, p) in profiles {
-        out.push_str(&format!("[{name}]\n"));
-        if let Some(host) = &p.host {
-            out.push_str(&format!("host={host}\n"));
+    let mut o = String::new();
+    for (nm, c) in m {
+        o.push_str(&format!("[{nm}]\n"));
+        if let Some(h) = &c.host {
+            o.push_str(&format!("host={h}\n"));
         }
-        if let Some(port) = p.port {
-            out.push_str(&format!("port={port}\n"));
+        if let Some(pt) = c.port {
+            o.push_str(&format!("port={pt}\n"));
         }
-        if let Some(user) = &p.user {
-            out.push_str(&format!("user={user}\n"));
+        if let Some(u) = &c.user {
+            o.push_str(&format!("user={u}\n"));
         }
-        if let Some(tls) = p.tls {
-            out.push_str(&format!("tls={tls}\n"));
+        if let Some(tls) = c.tls {
+            o.push_str(&format!("tls={tls}\n"));
         }
     }
 
-    let final_data = match encrypt_key {
-        Some(k) => encrypt_text(&out, k),
-        None => out,
+    let d = match k {
+        Some(key) => enc_txt(&o, key),
+        None => o,
     };
-    fs::write(path, final_data)
+    fs::write(p, d)
 }
 
-pub fn reset_local_config(path: &Path) -> io::Result<bool> {
-    if path.exists() {
-        fs::remove_file(path)?;
+pub fn reset_local_config(p: &Path) -> io::Result<bool> {
+    if p.exists() {
+        fs::remove_file(p)?;
         Ok(true)
     } else {
         Ok(false)
@@ -170,43 +162,33 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn temp_path(name: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!("{name}_{nanos}.conf"))
+    fn tmp(nm: &str) -> PathBuf {
+        let ns = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        std::env::temp_dir().join(format!("{nm}_{ns}.conf"))
     }
 
     #[test]
     fn save_load_multi_profile_and_encrypted() {
-        let path = temp_path("mikrotik_cfg_enc");
-        let cfg1 = LocalConfig {
+        let p = tmp("mikrotik_cfg_enc");
+        let c1 = LocalConfig {
             host: Some("192.168.88.1".to_string()),
             port: Some(8729),
             user: Some("admin".to_string()),
             tls: Some(true),
         };
-        let cfg2 = LocalConfig {
+        let c2 = LocalConfig {
             host: Some("10.0.0.1".to_string()),
             port: Some(8728),
             user: Some("ops".to_string()),
             tls: Some(false),
         };
 
-        save_local_config(&path, "kantor", &cfg1, Some("secret-key")).unwrap();
-        save_local_config(&path, "cabang", &cfg2, Some("secret-key")).unwrap();
+        save_local_config(&p, "kantor", &c1, Some("secret-key")).unwrap();
+        save_local_config(&p, "cabang", &c2, Some("secret-key")).unwrap();
 
-        assert!(load_local_config(&path, "kantor", None).is_err());
-        assert_eq!(
-            load_local_config(&path, "kantor", Some("secret-key")).unwrap(),
-            cfg1
-        );
-        assert_eq!(
-            load_local_config(&path, "cabang", Some("secret-key")).unwrap(),
-            cfg2
-        );
-
-        assert!(reset_local_config(&path).unwrap());
+        assert!(load_local_config(&p, "kantor", None).is_err());
+        assert_eq!(load_local_config(&p, "kantor", Some("secret-key")).unwrap(), c1);
+        assert_eq!(load_local_config(&p, "cabang", Some("secret-key")).unwrap(), c2);
+        assert!(reset_local_config(&p).unwrap());
     }
 }

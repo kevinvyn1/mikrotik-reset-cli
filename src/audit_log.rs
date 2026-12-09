@@ -4,54 +4,54 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn write_audit_log(
-    path: &Path,
-    host: &str,
-    port: u16,
+    p: &Path,
+    h: &str,
+    pt: u16,
     tls: bool,
-    subcommand: &str,
-    target_user: Option<&str>,
-    dry_run: bool,
-    status: &str,
-    detail: &str,
+    cmd: &str,
+    tu: Option<&str>,
+    dry: bool,
+    st: &str,
+    dt: &str,
 ) -> io::Result<()> {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    let line = format!(
+    let ln = format!(
         "{{\"ts_unix\":{},\"host\":\"{}\",\"port\":{},\"tls\":{},\"subcommand\":\"{}\",\"target_user\":{},\"dry_run\":{},\"status\":\"{}\",\"detail\":\"{}\"}}\n",
         ts,
-        escape_json(host),
-        port,
+        esc(h),
+        pt,
         tls,
-        escape_json(subcommand),
-        match target_user {
-            Some(u) => format!("\"{}\"", escape_json(u)),
+        esc(cmd),
+        match tu {
+            Some(u) => format!("\"{}\"", esc(u)),
             None => "null".to_string(),
         },
-        dry_run,
-        escape_json(status),
-        escape_json(detail),
+        dry,
+        esc(st),
+        esc(dt),
     );
 
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    file.write_all(line.as_bytes())
+    let mut f = OpenOptions::new().create(true).append(true).open(p)?;
+    f.write_all(ln.as_bytes())
 }
 
-fn escape_json(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
+fn esc(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            x => o.push(x),
         }
     }
-    out
+    o
 }
 
 #[cfg(test)]
@@ -62,28 +62,17 @@ mod tests {
 
     #[test]
     fn appends_jsonl_audit_entry() {
-        let nanos = SystemTime::now()
+        let ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("mikrotik_audit_{nanos}.jsonl"));
+        let p = std::env::temp_dir().join(format!("mikrotik_audit_{ns}.jsonl"));
 
-        write_audit_log(
-            &path,
-            "192.168.88.1",
-            8728,
-            false,
-            "reset-password",
-            Some("admin"),
-            true,
-            "ok",
-            "dry-run passed",
-        )
-        .unwrap();
+        write_audit_log(&p, "192.168.88.1", 8728, false, "reset-password", Some("admin"), true, "ok", "dry-run passed").unwrap();
 
-        let content = fs::read_to_string(&path).unwrap();
-        assert!(content.contains("\"host\":\"192.168.88.1\""));
-        assert!(content.contains("\"dry_run\":true"));
-        let _ = fs::remove_file(&path);
+        let s = fs::read_to_string(&p).unwrap();
+        assert!(s.contains("\"host\":\"192.168.88.1\""));
+        assert!(s.contains("\"dry_run\":true"));
+        let _ = fs::remove_file(&p);
     }
 }

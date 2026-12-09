@@ -18,19 +18,19 @@ enum ApiStream {
 }
 
 impl Read for ApiStream {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
         match self {
-            ApiStream::Plain(s) => s.read(buf),
-            ApiStream::Tls(s) => s.read(buf),
+            ApiStream::Plain(s) => s.read(b),
+            ApiStream::Tls(s) => s.read(b),
         }
     }
 }
 
 impl Write for ApiStream {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
         match self {
-            ApiStream::Plain(s) => s.write(buf),
-            ApiStream::Tls(s) => s.write(buf),
+            ApiStream::Plain(s) => s.write(b),
+            ApiStream::Tls(s) => s.write(b),
         }
     }
 
@@ -43,57 +43,47 @@ impl Write for ApiStream {
 }
 
 pub struct RouterOsClient {
-    stream: ApiStream,
+    s: ApiStream,
 }
 
 impl RouterOsClient {
-    pub fn connect(
-        host: &str,
-        port: u16,
-        timeout_secs: u64,
-        use_tls: bool,
-        insecure_tls: bool,
-    ) -> io::Result<Self> {
-        let addr_str = format!("{host}:{port}");
-        let addr = addr_str
+    pub fn connect(h: &str, pt: u16, to: u64, tls: bool, ins: bool) -> io::Result<Self> {
+        let a = format!("{h}:{pt}")
             .to_socket_addrs()?
             .next()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid host address"))?;
 
-        let timeout = Duration::from_secs(timeout_secs);
-        let tcp = TcpStream::connect_timeout(&addr, timeout)?;
-        tcp.set_read_timeout(Some(timeout))?;
-        tcp.set_write_timeout(Some(timeout))?;
+        let d = Duration::from_secs(to);
+        let tcp = TcpStream::connect_timeout(&a, d)?;
+        tcp.set_read_timeout(Some(d))?;
+        tcp.set_write_timeout(Some(d))?;
 
-        let stream = if use_tls {
-            let connector = TlsConnector::builder()
-                .danger_accept_invalid_certs(insecure_tls)
-                .danger_accept_invalid_hostnames(insecure_tls)
+        let s = if tls {
+            let c = TlsConnector::builder()
+                .danger_accept_invalid_certs(ins)
+                .danger_accept_invalid_hostnames(ins)
                 .build()
                 .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("TLS init error: {e}")))?;
-            let tls_stream = connector
-                .connect(host, tcp)
+            let ts = c
+                .connect(h, tcp)
                 .map_err(|e| io::Error::new(io::ErrorKind::ConnectionRefused, format!("TLS handshake failed: {e}")))?;
-            ApiStream::Tls(tls_stream)
+            ApiStream::Tls(ts)
         } else {
             ApiStream::Plain(tcp)
         };
 
-        Ok(Self { stream })
+        Ok(Self { s })
     }
 
-    pub fn login(&mut self, username: &str, password: &str) -> Result<(), String> {
-        let words = vec![
+    pub fn login(&mut self, u: &str, pw: &str) -> Result<(), String> {
+        let w = vec![
             "/login".to_string(),
-            format!("=name={username}"),
-            format!("=password={password}"),
+            format!("=name={u}"),
+            format!("=password={pw}"),
         ];
-        let responses = self.execute(&words)?;
-        if let Some(trap) = responses
-            .iter()
-            .find(|s| s.reply == "!trap" || s.reply == "!fatal")
-        {
-            let msg = trap
+        let r = self.execute(&w)?;
+        if let Some(t) = r.iter().find(|x| x.reply == "!trap" || x.reply == "!fatal") {
+            let msg = t
                 .attrs
                 .get("message")
                 .cloned()
@@ -101,235 +91,210 @@ impl RouterOsClient {
             return Err(msg);
         }
 
-        if let Some(done) = responses.iter().find(|s| s.reply == "!done") {
-            if let Some(challenge_hex) = done.attrs.get("ret") {
-                return self.login_legacy_md5(username, password, challenge_hex);
+        if let Some(dn) = r.iter().find(|x| x.reply == "!done") {
+            if let Some(ch) = dn.attrs.get("ret") {
+                return self.login_md5(u, pw, ch);
             }
             return Ok(());
         }
         Err("Unexpected login response from RouterOS".to_string())
     }
 
-    fn login_legacy_md5(
-        &mut self,
-        username: &str,
-        password: &str,
-        challenge_hex: &str,
-    ) -> Result<(), String> {
-        let challenge = decode_hex(challenge_hex)?;
-        let mut payload = Vec::with_capacity(1 + password.len() + challenge.len());
-        payload.push(0x00);
-        payload.extend_from_slice(password.as_bytes());
-        payload.extend_from_slice(&challenge);
-        let response_hex = md5_hex(&payload);
+    fn login_md5(&mut self, u: &str, pw: &str, ch_hx: &str) -> Result<(), String> {
+        let ch = decode_hex(ch_hx)?;
+        let mut p = Vec::with_capacity(1 + pw.len() + ch.len());
+        p.push(0x00);
+        p.extend_from_slice(pw.as_bytes());
+        p.extend_from_slice(&ch);
+        let res = md5_hex(&p);
 
-        let words = vec![
+        let w = vec![
             "/login".to_string(),
-            format!("=name={username}"),
-            format!("=response=00{response_hex}"),
+            format!("=name={u}"),
+            format!("=response=00{res}"),
         ];
-        let responses = self.execute(&words)?;
-        check_trap(&responses)?;
+        let r = self.execute(&w)?;
+        chk_trap(&r)?;
         Ok(())
     }
 
-    pub fn find_user_id(&mut self, target_username: &str) -> Result<String, String> {
-        let words = vec![
+    pub fn find_user_id(&mut self, tu: &str) -> Result<String, String> {
+        let w = vec![
             "/user/print".to_string(),
-            format!("?name={target_username}"),
+            format!("?name={tu}"),
             "=.proplist=.id,name".to_string(),
         ];
-        let responses = self.execute(&words)?;
-        check_trap(&responses)?;
+        let r = self.execute(&w)?;
+        chk_trap(&r)?;
 
-        for sentence in responses {
-            if sentence.reply == "!re" {
-                if let Some(id) = sentence.attrs.get(".id") {
+        for x in r {
+            if x.reply == "!re" {
+                if let Some(id) = x.attrs.get(".id") {
                     return Ok(id.clone());
                 }
             }
         }
-        Err(format!("User '{target_username}' not found on MikroTik"))
+        Err(format!("User '{tu}' not found on MikroTik"))
     }
 
-    pub fn check_file_exists(&mut self, file_name: &str) -> Result<bool, String> {
-        let words = vec![
+    pub fn check_file_exists(&mut self, fnm: &str) -> Result<bool, String> {
+        let w = vec![
             "/file/print".to_string(),
-            format!("?name={file_name}"),
+            format!("?name={fnm}"),
             "=.proplist=.id,name".to_string(),
         ];
-        let responses = self.execute(&words)?;
-        check_trap(&responses)?;
-        Ok(responses.iter().any(|s| s.reply == "!re"))
+        let r = self.execute(&w)?;
+        chk_trap(&r)?;
+        Ok(r.iter().any(|x| x.reply == "!re"))
     }
 
-    pub fn reset_user_password(
-        &mut self,
-        target_username: &str,
-        new_password: &str,
-    ) -> Result<(), String> {
-        let user_id = self.find_user_id(target_username)?;
-        let words = vec![
+    pub fn reset_user_password(&mut self, tu: &str, np: &str) -> Result<(), String> {
+        let id = self.find_user_id(tu)?;
+        let w = vec![
             "/user/set".to_string(),
-            format!("=.id={user_id}"),
-            format!("=password={new_password}"),
+            format!("=.id={id}"),
+            format!("=password={np}"),
         ];
-        let responses = self.execute(&words)?;
-        check_trap(&responses)?;
+        let r = self.execute(&w)?;
+        chk_trap(&r)?;
         Ok(())
     }
 
-    pub fn save_backup(&mut self, name: &str) -> Result<(), String> {
-        let words = vec![
-            "/system/backup/save".to_string(),
-            format!("=name={name}"),
-        ];
-        let responses = self.execute(&words)?;
-        check_trap(&responses)?;
+    pub fn save_backup(&mut self, nm: &str) -> Result<(), String> {
+        let w = vec!["/system/backup/save".to_string(), format!("=name={nm}")];
+        let r = self.execute(&w)?;
+        chk_trap(&r)?;
         Ok(())
     }
 
-    pub fn export_rsc(&mut self, remote_name: &str) -> Result<String, String> {
-        let words = vec![
-            "/export".to_string(),
-            format!("=file={remote_name}"),
-        ];
-        let responses = self.execute(&words)?;
-        check_trap(&responses)?;
+    pub fn export_rsc(&mut self, nm: &str) -> Result<String, String> {
+        let w = vec!["/export".to_string(), format!("=file={nm}")];
+        let r = self.execute(&w)?;
+        chk_trap(&r)?;
 
-        // Fetch exported file content via /file/print =.proplist=contents
-        let file_name = if remote_name.ends_with(".rsc") {
-            remote_name.to_string()
+        let fnm = if nm.ends_with(".rsc") {
+            nm.to_string()
         } else {
-            format!("{remote_name}.rsc")
+            format!("{nm}.rsc")
         };
-        let fetch_words = vec![
+        let fw = vec![
             "/file/print".to_string(),
-            format!("?name={file_name}"),
+            format!("?name={fnm}"),
             "=.proplist=name,contents".to_string(),
         ];
-        let fetch_resp = self.execute(&fetch_words)?;
-        check_trap(&fetch_resp)?;
-        for s in fetch_resp {
-            if s.reply == "!re" {
-                if let Some(contents) = s.attrs.get("contents") {
-                    return Ok(contents.clone());
+        let fr = self.execute(&fw)?;
+        chk_trap(&fr)?;
+        for x in fr {
+            if x.reply == "!re" {
+                if let Some(c) = x.attrs.get("contents") {
+                    return Ok(c.clone());
                 }
             }
         }
         Err(format!(
-            "Export '{file_name}' created on router, but file contents exceeded API inline size or were unavailable."
+            "Export '{fnm}' created on router, but file contents exceeded API inline size or were unavailable."
         ))
     }
 
     pub fn reset_configuration(
         &mut self,
-        no_defaults: bool,
-        keep_users: bool,
-        skip_backup: bool,
-        run_after_reset: Option<&str>,
+        nd: bool,
+        ku: bool,
+        sb: bool,
+        rar: Option<&str>,
     ) -> Result<(), String> {
-        let mut words = vec![
+        let mut w = vec![
             "/system/reset-configuration".to_string(),
-            format!("=no-defaults={}", yes_no(no_defaults)),
-            format!("=keep-users={}", yes_no(keep_users)),
-            format!("=skip-backup={}", yes_no(skip_backup)),
+            format!("=no-defaults={}", yn(nd)),
+            format!("=keep-users={}", yn(ku)),
+            format!("=skip-backup={}", yn(sb)),
         ];
-        if let Some(script) = run_after_reset {
-            words.push(format!("=run-after-reset={script}"));
+        if let Some(sc) = rar {
+            w.push(format!("=run-after-reset={sc}"));
         }
 
-        match self.execute(&words) {
-            Ok(responses) => check_trap(&responses),
+        match self.execute(&w) {
+            Ok(r) => chk_trap(&r),
             Err(e) if e.contains("UnexpectedEof") || e.contains("connection") => Ok(()),
             Err(e) => Err(e),
         }
     }
 
-    pub fn execute(&mut self, words: &[String]) -> Result<Vec<Sentence>, String> {
-        self.write_sentence(words)
+    pub fn execute(&mut self, w: &[String]) -> Result<Vec<Sentence>, String> {
+        self.wr_sent(w)
             .map_err(|e| format!("Failed sending RouterOS API command: {e}"))?;
 
-        let mut sentences = Vec::new();
+        let mut o = Vec::new();
         loop {
-            let raw_words = self
-                .read_sentence()
+            let rw = self
+                .rd_sent()
                 .map_err(|e| format!("Failed reading RouterOS API response: {e}"))?;
-            if raw_words.is_empty() {
+            if rw.is_empty() {
                 continue;
             }
-            let sentence = parse_sentence(&raw_words);
-            let is_terminal = sentence.reply == "!done" || sentence.reply == "!fatal";
-            sentences.push(sentence);
-            if is_terminal {
+            let st = parse_sentence(&rw);
+            let dn = st.reply == "!done" || st.reply == "!fatal";
+            o.push(st);
+            if dn {
                 break;
             }
         }
-        Ok(sentences)
+        Ok(o)
     }
 
-    fn write_sentence(&mut self, words: &[String]) -> io::Result<()> {
-        for word in words {
-            let bytes = word.as_bytes();
-            let len_bytes = encode_length(bytes.len());
-            self.stream.write_all(&len_bytes)?;
-            self.stream.write_all(bytes)?;
+    fn wr_sent(&mut self, w: &[String]) -> io::Result<()> {
+        for x in w {
+            let b = x.as_bytes();
+            let lb = encode_length(b.len());
+            self.s.write_all(&lb)?;
+            self.s.write_all(b)?;
         }
-        self.stream.write_all(&[0])?;
-        self.stream.flush()
+        self.s.write_all(&[0])?;
+        self.s.flush()
     }
 
-    fn read_sentence(&mut self) -> io::Result<Vec<String>> {
-        let mut words = Vec::new();
+    fn rd_sent(&mut self) -> io::Result<Vec<String>> {
+        let mut w = Vec::new();
         loop {
-            let len = decode_length(&mut self.stream)?;
-            if len == 0 {
+            let l = decode_length(&mut self.s)?;
+            if l == 0 {
                 break;
             }
-            let mut buf = vec![0u8; len];
-            self.stream.read_exact(&mut buf)?;
-            words.push(String::from_utf8_lossy(&buf).into_owned());
+            let mut b = vec![0u8; l];
+            self.s.read_exact(&mut b)?;
+            w.push(String::from_utf8_lossy(&b).into_owned());
         }
-        Ok(words)
+        Ok(w)
     }
 }
 
-pub fn wait_until_online(host: &str, port: u16, max_wait_secs: u64) -> Result<u64, String> {
-    let start = Instant::now();
-    let deadline = start + Duration::from_secs(max_wait_secs);
-    // Give router a brief moment to actually drop offline for reboot
+pub fn wait_until_online(h: &str, pt: u16, mx: u64) -> Result<u64, String> {
+    let st = Instant::now();
+    let dl = st + Duration::from_secs(mx);
     thread::sleep(Duration::from_secs(3));
 
-    while Instant::now() < deadline {
-        let addr_str = format!("{host}:{port}");
-        if let Ok(mut addrs) = addr_str.to_socket_addrs() {
-            if let Some(addr) = addrs.next() {
-                if TcpStream::connect_timeout(&addr, Duration::from_secs(2)).is_ok() {
-                    return Ok(start.elapsed().as_secs());
+    while Instant::now() < dl {
+        if let Ok(mut ad) = format!("{h}:{pt}").to_socket_addrs() {
+            if let Some(a) = ad.next() {
+                if TcpStream::connect_timeout(&a, Duration::from_secs(2)).is_ok() {
+                    return Ok(st.elapsed().as_secs());
                 }
             }
         }
         thread::sleep(Duration::from_secs(2));
     }
     Err(format!(
-        "Timeout: {host}:{port} tidak kembali online dalam {max_wait_secs} detik"
+        "Timeout: {h}:{pt} tidak kembali online dalam {mx} detik"
     ))
 }
 
-fn yes_no(val: bool) -> &'static str {
-    if val {
-        "yes"
-    } else {
-        "no"
-    }
+fn yn(v: bool) -> &'static str {
+    if v { "yes" } else { "no" }
 }
 
-fn check_trap(responses: &[Sentence]) -> Result<(), String> {
-    if let Some(trap) = responses
-        .iter()
-        .find(|s| s.reply == "!trap" || s.reply == "!fatal")
-    {
-        let msg = trap
+fn chk_trap(r: &[Sentence]) -> Result<(), String> {
+    if let Some(t) = r.iter().find(|x| x.reply == "!trap" || x.reply == "!fatal") {
+        let msg = t
             .attrs
             .get("message")
             .cloned()
@@ -339,69 +304,64 @@ fn check_trap(responses: &[Sentence]) -> Result<(), String> {
     Ok(())
 }
 
-pub fn parse_sentence(words: &[String]) -> Sentence {
-    let reply = words.first().cloned().unwrap_or_default();
-    let mut attrs = HashMap::new();
-    for word in words.iter().skip(1) {
-        if let Some(rest) = word.strip_prefix('=') {
-            if let Some((k, v)) = rest.split_once('=') {
-                attrs.insert(k.to_string(), v.to_string());
+pub fn parse_sentence(w: &[String]) -> Sentence {
+    let rp = w.first().cloned().unwrap_or_default();
+    let mut at = HashMap::new();
+    for x in w.iter().skip(1) {
+        if let Some(rs) = x.strip_prefix('=') {
+            if let Some((k, v)) = rs.split_once('=') {
+                at.insert(k.to_string(), v.to_string());
             } else {
-                attrs.insert(rest.to_string(), String::new());
+                at.insert(rs.to_string(), String::new());
             }
         }
     }
-    Sentence { reply, attrs }
+    Sentence { reply: rp, attrs: at }
 }
 
-pub fn encode_length(len: usize) -> Vec<u8> {
-    if len < 0x80 {
-        vec![len as u8]
-    } else if len < 0x4000 {
-        let v = (len as u16) | 0x8000;
-        v.to_be_bytes().to_vec()
-    } else if len < 0x20_0000 {
-        let v = (len as u32) | 0xC0_0000;
-        let b = v.to_be_bytes();
+pub fn encode_length(l: usize) -> Vec<u8> {
+    if l < 0x80 {
+        vec![l as u8]
+    } else if l < 0x4000 {
+        ((l as u16) | 0x8000).to_be_bytes().to_vec()
+    } else if l < 0x20_0000 {
+        let b = ((l as u32) | 0xC0_0000).to_be_bytes();
         vec![b[1], b[2], b[3]]
-    } else if len < 0x1000_0000 {
-        let v = (len as u32) | 0xE000_0000;
-        v.to_be_bytes().to_vec()
+    } else if l < 0x1000_0000 {
+        ((l as u32) | 0xE000_0000).to_be_bytes().to_vec()
     } else {
-        let mut out = vec![0xF0];
-        out.extend_from_slice(&(len as u32).to_be_bytes());
-        out
+        let mut o = vec![0xF0];
+        o.extend_from_slice(&(l as u32).to_be_bytes());
+        o
     }
 }
 
-pub fn decode_length<R: Read>(reader: &mut R) -> io::Result<usize> {
-    let mut first = [0u8; 1];
-    reader.read_exact(&mut first)?;
-    let b0 = first[0];
+pub fn decode_length<R: Read>(r: &mut R) -> io::Result<usize> {
+    let mut f = [0u8; 1];
+    r.read_exact(&mut f)?;
+    let b0 = f[0];
 
     if (b0 & 0x80) == 0 {
         Ok(b0 as usize)
     } else if (b0 & 0xC0) == 0x80 {
         let mut b1 = [0u8; 1];
-        reader.read_exact(&mut b1)?;
+        r.read_exact(&mut b1)?;
         Ok((((b0 & 0x3F) as usize) << 8) | (b1[0] as usize))
     } else if (b0 & 0xE0) == 0xC0 {
-        let mut rest = [0u8; 2];
-        reader.read_exact(&mut rest)?;
-        Ok((((b0 & 0x1F) as usize) << 16)
-            | ((rest[0] as usize) << 8)
-            | (rest[1] as usize))
+        let mut rs = [0u8; 2];
+        r.read_exact(&mut rs)?;
+        Ok((((b0 & 0x1F) as usize) << 16) | ((rs[0] as usize) << 8) | (rs[1] as usize))
     } else if (b0 & 0xF0) == 0xE0 {
-        let mut rest = [0u8; 3];
-        reader.read_exact(&mut rest)?;
+        let mut rs = [0u8; 3];
+        r.read_exact(&mut rs)?;
         Ok((((b0 & 0x0F) as usize) << 24)
-            | ((rest[0] as usize) << 16)
-            | ((rest[1] as usize) << 8)
-            | (rest[2] as usize))
+            | ((rs[0] as usize) << 16)
+            | ((rs[1] as usize) << 8)
+            | (rs[2] as usize))
     } else {
-        let mut rest = [0u8; 4];
-        reader.read_exact(&mut rest)?;
-        Ok(u32::from_be_bytes(rest) as usize)
+        let mut rs = [0u8; 4];
+        r.read_exact(&mut rs)?;
+        Ok(u32::from_be_bytes(rs) as usize)
     }
 }
 
@@ -412,22 +372,17 @@ mod tests {
 
     #[test]
     fn roundtrip_lengths() {
-        for &len in &[0usize, 1, 127, 128, 16383, 16384, 2_097_151, 2_097_152] {
-            let encoded = encode_length(len);
-            let mut cursor = Cursor::new(encoded);
-            let decoded = decode_length(&mut cursor).unwrap();
-            assert_eq!(len, decoded);
+        for &l in &[0usize, 1, 127, 128, 16383, 16384, 2_097_151, 2_097_152] {
+            let e = encode_length(l);
+            let mut c = Cursor::new(e);
+            assert_eq!(l, decode_length(&mut c).unwrap());
         }
     }
 
     #[test]
     fn parses_sentence_attributes() {
-        let words = vec![
-            "!re".to_string(),
-            "=.id=*1".to_string(),
-            "=name=admin".to_string(),
-        ];
-        let s = parse_sentence(&words);
+        let w = vec!["!re".to_string(), "=.id=*1".to_string(), "=name=admin".to_string()];
+        let s = parse_sentence(&w);
         assert_eq!(s.reply, "!re");
         assert_eq!(s.attrs.get(".id").map(String::as_str), Some("*1"));
         assert_eq!(s.attrs.get("name").map(String::as_str), Some("admin"));

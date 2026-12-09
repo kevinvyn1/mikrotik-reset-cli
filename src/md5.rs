@@ -1,6 +1,3 @@
-//! Minimal pure-Rust RFC 1321 MD5 implementation for legacy RouterOS (< 6.43) challenge login
-//! and local config key derivation.
-
 const S: [u32; 64] = [
     7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
     5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
@@ -27,25 +24,23 @@ const K: [u32; 64] = [
     0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
 ];
 
-pub fn md5_bytes(input: &[u8]) -> [u8; 16] {
-    let mut msg = input.to_vec();
-    let bit_len = (input.len() as u64).wrapping_mul(8);
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
+pub fn md5_bytes(inp: &[u8]) -> [u8; 16] {
+    let mut m = inp.to_vec();
+    let bl = (inp.len() as u64).wrapping_mul(8);
+    m.push(0x80);
+    while (m.len() % 64) != 56 {
+        m.push(0);
     }
-    msg.extend_from_slice(&bit_len.to_le_bytes());
+    m.extend_from_slice(&bl.to_le_bytes());
 
-    let mut a0: u32 = 0x67452301;
-    let mut b0: u32 = 0xefcdab89;
-    let mut c0: u32 = 0x98badcfe;
-    let mut d0: u32 = 0x10325476;
+    let (mut a0, mut b0, mut c0, mut d0): (u32, u32, u32, u32) =
+        (0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476);
 
-    for chunk in msg.chunks_exact(64) {
-        let mut m = [0u32; 16];
-        for (i, word) in m.iter_mut().enumerate() {
+    for ch in m.chunks_exact(64) {
+        let mut w = [0u32; 16];
+        for (i, x) in w.iter_mut().enumerate() {
             let j = i * 4;
-            *word = u32::from_le_bytes([chunk[j], chunk[j + 1], chunk[j + 2], chunk[j + 3]]);
+            *x = u32::from_le_bytes([ch[j], ch[j + 1], ch[j + 2], ch[j + 3]]);
         }
 
         let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
@@ -56,12 +51,12 @@ pub fn md5_bytes(input: &[u8]) -> [u8; 16] {
                 32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
                 _ => (c ^ (b | (!d)), (7 * i) % 16),
             };
-            let temp = d;
+            let t = d;
             d = c;
             c = b;
-            let sum = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]);
-            b = b.wrapping_add(sum.rotate_left(S[i]));
-            a = temp;
+            let s = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(w[g]);
+            b = b.wrapping_add(s.rotate_left(S[i]));
+            a = t;
         }
 
         a0 = a0.wrapping_add(a);
@@ -70,36 +65,36 @@ pub fn md5_bytes(input: &[u8]) -> [u8; 16] {
         d0 = d0.wrapping_add(d);
     }
 
-    let mut digest = [0u8; 16];
-    digest[0..4].copy_from_slice(&a0.to_le_bytes());
-    digest[4..8].copy_from_slice(&b0.to_le_bytes());
-    digest[8..12].copy_from_slice(&c0.to_le_bytes());
-    digest[12..16].copy_from_slice(&d0.to_le_bytes());
-    digest
-}
-
-pub fn md5_hex(input: &[u8]) -> String {
-    let digest = md5_bytes(input);
-    let mut out = String::with_capacity(32);
-    for b in digest {
-        out.push_str(&format!("{b:02x}"));
-    }
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&a0.to_le_bytes());
+    out[4..8].copy_from_slice(&b0.to_le_bytes());
+    out[8..12].copy_from_slice(&c0.to_le_bytes());
+    out[12..16].copy_from_slice(&d0.to_le_bytes());
     out
 }
 
-pub fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
-    if hex.len() % 2 != 0 {
+pub fn md5_hex(inp: &[u8]) -> String {
+    let d = md5_bytes(inp);
+    let mut o = String::with_capacity(32);
+    for b in d {
+        o.push_str(&format!("{b:02x}"));
+    }
+    o
+}
+
+pub fn decode_hex(hx: &str) -> Result<Vec<u8>, String> {
+    if hx.len() % 2 != 0 {
         return Err("Invalid hex challenge length".to_string());
     }
-    let mut out = Vec::with_capacity(hex.len() / 2);
-    let bytes = hex.as_bytes();
-    for i in (0..bytes.len()).step_by(2) {
-        let pair = std::str::from_utf8(&bytes[i..i + 2]).map_err(|e| e.to_string())?;
-        let val = u8::from_str_radix(pair, 16)
-            .map_err(|_| format!("Invalid hex byte '{pair}' in challenge"))?;
-        out.push(val);
+    let mut o = Vec::with_capacity(hx.len() / 2);
+    let bs = hx.as_bytes();
+    for i in (0..bs.len()).step_by(2) {
+        let p = std::str::from_utf8(&bs[i..i + 2]).map_err(|e| e.to_string())?;
+        let v = u8::from_str_radix(p, 16)
+            .map_err(|_| format!("Invalid hex byte '{p}' in challenge"))?;
+        o.push(v);
     }
-    Ok(out)
+    Ok(o)
 }
 
 #[cfg(test)]
@@ -110,15 +105,11 @@ mod tests {
     fn rfc1321_vectors() {
         assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
         assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
-        assert_eq!(
-            md5_hex(b"message digest"),
-            "f96b697d7cb7938d525a2f31aaf161d0"
-        );
+        assert_eq!(md5_hex(b"message digest"), "f96b697d7cb7938d525a2f31aaf161d0");
     }
 
     #[test]
     fn hex_roundtrip() {
-        let bytes = decode_hex("01abff").unwrap();
-        assert_eq!(bytes, vec![0x01, 0xab, 0xff]);
+        assert_eq!(decode_hex("01abff").unwrap(), vec![0x01, 0xab, 0xff]);
     }
 }

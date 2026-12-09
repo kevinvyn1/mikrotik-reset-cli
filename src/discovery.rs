@@ -5,9 +5,31 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceKind {
+    MikroTikRouter,
+    MikroTikSwitch,
+    Router,
+    SwitchAp,
+}
+
+impl DeviceKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DeviceKind::MikroTikRouter => "MikroTik Router",
+            DeviceKind::MikroTikSwitch => "MikroTik Switch",
+            DeviceKind::Router => "Router",
+            DeviceKind::SwitchAp => "Switch / AP",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FoundDevice {
     pub ip: String,
+    pub identity: String,
+    pub board: String,
+    pub kind: DeviceKind,
     pub api: bool,
     pub tls: bool,
     pub winbox: bool,
@@ -25,11 +47,12 @@ impl FoundDevice {
         if self.winbox {
             ps.push("Winbox:8291");
         }
-        if ps.is_empty() {
+        let nm = if self.identity.is_empty() {
             self.ip.clone()
         } else {
-            format!("{} [{}]", self.ip, ps.join(", "))
-        }
+            format!("{} ({})", self.ip, self.identity)
+        };
+        format!("[{}] {} [{}]", self.kind.as_str(), nm, ps.join(", "))
     }
 }
 
@@ -53,7 +76,7 @@ pub fn scan_mndp(secs: u64) -> Vec<String> {
     ips.into_iter().collect()
 }
 
-fn local_v4() -> Option<Ipv4Addr> {
+pub fn local_v4() -> Option<Ipv4Addr> {
     let sk = UdpSocket::bind("0.0.0.0:0").ok()?;
     let _ = sk.connect("8.8.8.8:80");
     match sk.local_addr().ok()?.ip() {
@@ -89,10 +112,31 @@ fn add_net(nets: &mut BTreeSet<[u8; 3]>, ip: &str) {
 
 fn probe_port(ip: Ipv4Addr, pt: u16) -> bool {
     let sa = SocketAddr::new(IpAddr::V4(ip), pt);
-    TcpStream::connect_timeout(&sa, Duration::from_millis(220)).is_ok()
+    TcpStream::connect_timeout(&sa, Duration::from_millis(200)).is_ok()
 }
 
-fn scan_subnets(nets: &[[u8; 3]], extra_ips: &[Ipv4Addr]) -> BTreeMap<String, FoundDevice> {
+pub fn classify_device(platform: &str, board: &str, api: bool, tls: bool, winbox: bool) -> DeviceKind {
+    let p = platform.to_ascii_lowercase();
+    let b = board.to_ascii_lowercase();
+    let is_mt = api || tls || winbox || p.contains("mikrotik");
+    if is_mt {
+        if b.contains("crs") || b.contains("css") || p.contains("swos") || b.contains("switch") {
+            DeviceKind::MikroTikSwitch
+        } else {
+            DeviceKind::MikroTikRouter
+        }
+    } else if b.contains("switch") || p.contains("switch") {
+        DeviceKind::SwitchAp
+    } else {
+        DeviceKind::Router
+    }
+}
+
+fn scan_subnets(
+    nets: &[[u8; 3]],
+    extra_ips: &[Ipv4Addr],
+    meta: &BTreeMap<String, (String, String, String)>,
+) -> BTreeMap<String, FoundDevice> {
     let mut tgts = BTreeSet::new();
     for &n in nets {
         for h in 1u8..=254u8 {
@@ -130,15 +174,7 @@ fn scan_subnets(nets: &[[u8; 3]], extra_ips: &[Ipv4Addr]) -> BTreeMap<String, Fo
             if api || tls || wb {
                 let s = ip.to_string();
                 let mut g = res.lock().unwrap();
-                g.insert(
-                    s.clone(),
-                    FoundDevice {
-                        ip: s,
-                        api,
-                        tls,
-                        winbox: wb,
-                    },
-                );
+                g.insert(s.clone(), (s, api, tls, wb));
             }
         }));
     }
@@ -147,8 +183,25 @@ fn scan_subnets(nets: &[[u8; 3]], extra_ips: &[Ipv4Addr]) -> BTreeMap<String, Fo
         let _ = h.join();
     }
 
-    let g = res.lock().unwrap();
-    g.clone()
+    let raw_map = res.lock().unwrap();
+    let mut out = BTreeMap::new();
+    for (ip, (_, api, tls, winbox)) in raw_map.iter() {
+        let (id, pf, bd) = meta.get(ip).cloned().unwrap_or_default();
+        let kind = classify_device(&pf, &bd, *api, *tls, *winbox);
+        out.insert(
+            ip.clone(),
+            FoundDevice {
+                ip: ip.clone(),
+                identity: id,
+                board: bd,
+                kind,
+                api: *api,
+                tls: *tls,
+                winbox: *winbox,
+            },
+        );
+    }
+    out
 }
 
 pub fn discover_detailed(
@@ -162,6 +215,7 @@ pub fn discover_detailed(
 ) -> Vec<FoundDevice> {
     let mut nets = BTreeSet::new();
     let mut extras = Vec::new();
+    let mut meta: BTreeMap<String, (String, String, String)> = BTreeMap::new();
 
     for d in [
         [192, 168, 88],
@@ -196,8 +250,22 @@ pub fn discover_detailed(
 
     if let Ok(mut c) = RouterOsClient::connect(seed, pt, to, tls, ins) {
         if c.login(u, pw).is_ok() {
+            let (sid, sbd) = c.get_system_info();
+            meta.insert(seed.to_string(), (sid, "MikroTik".to_string(), sbd));
+
+            if let Ok(nbs) = c.list_neighbors_full() {
+                for (ip, id, pf, bd, _) in nbs {
+                    if !ip.is_empty() {
+                        add_net(&mut nets, &ip);
+                        if let Ok(v4) = ip.parse::<Ipv4Addr>() {
+                            extras.push(v4);
+                        }
+                        meta.insert(ip, (id, pf, bd));
+                    }
+                }
+            }
+
             for list in [
-                c.list_mikrotik_neighbors().unwrap_or_default(),
                 c.list_ip_addresses().unwrap_or_default(),
                 c.list_arp_ips().unwrap_or_default(),
                 c.list_dhcp_lease_ips().unwrap_or_default(),
@@ -217,7 +285,26 @@ pub fn discover_detailed(
     }
 
     let nv: Vec<[u8; 3]> = nets.into_iter().collect();
-    let map = scan_subnets(&nv, &extras);
+    let mut map = scan_subnets(&nv, &extras, &meta);
+
+    for (ip, (id, pf, bd)) in meta {
+        if !map.contains_key(&ip) && !ip.is_empty() && !ip.contains(':') {
+            let kind = classify_device(&pf, &bd, false, false, false);
+            map.insert(
+                ip.clone(),
+                FoundDevice {
+                    ip,
+                    identity: id,
+                    board: bd,
+                    kind,
+                    api: false,
+                    tls: false,
+                    winbox: false,
+                },
+            );
+        }
+    }
+
     map.into_values().collect()
 }
 
@@ -252,5 +339,11 @@ mod tests {
         assert_eq!(prefix24("10.10.20.5"), Some([10, 10, 20]));
         assert_eq!(prefix24("8.8.8.8"), None);
         assert_eq!(prefix24("127.0.0.1"), None);
+    }
+
+    #[test]
+    fn classifies_mikrotik_switch_vs_router() {
+        assert_eq!(classify_device("MikroTik", "CRS326-24G-2S+", true, false, true), DeviceKind::MikroTikSwitch);
+        assert_eq!(classify_device("MikroTik", "RB750Gr3", true, false, true), DeviceKind::MikroTikRouter);
     }
 }

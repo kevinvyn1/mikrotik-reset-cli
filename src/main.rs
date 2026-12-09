@@ -1,10 +1,15 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod audit_log;
+mod auth;
 mod discovery;
 mod fx;
 mod gui;
 mod local_config;
 mod md5;
 mod routeros_api;
+mod speedtest;
+mod topology;
 mod ui;
 mod updater;
 
@@ -295,6 +300,8 @@ fn run() -> Result<(), String> {
                 port: Some(pt),
                 user: Some(u.clone()),
                 tls: Some(tls),
+                theme: None,
+                sidebar_collapsed: None,
             };
             save_local_config(&a.cp, &a.pr, &nc, a.ek.as_deref())
                 .map_err(|e| format!("Gagal menyimpan config lokal: {e}"))?;

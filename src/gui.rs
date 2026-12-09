@@ -1,12 +1,16 @@
-use crate::discovery::{discover_detailed, FoundDevice};
+use crate::auth::{has_account, register_local, verify_login};
+use crate::discovery::{discover_detailed, local_v4, FoundDevice};
 use crate::fx::{
-    card, dropdown, nav_pill, play_sfx, pro_btn, pulse_dot, toast_bar, Sfx, BG, BTN, BTN_A,
-    BTN_H, CARD, ELEV, MUTED, WHITE,
+    card, draw_liquid_bg, draw_logo, draw_snow, dropdown, ease_out, nav_pill, pro_btn, pulse_dot,
+    side_item, toast_bar, Palette, Theme, PAL_CHRISTMAS, PAL_DEFAULT, PAL_LIQUID, RAD, WIN_RAD,
 };
 use crate::local_config::{load_local_config, reset_local_config, save_local_config, LocalConfig};
 use crate::routeros_api::RouterOsClient;
+use crate::speedtest::{run_real_speedtest, SpeedResult};
+use crate::topology::{fetch_live_topology, TopoBranch, TopoNode, TopoTree};
 use crate::updater::{check_latest_release, current_version, download_and_apply_update, ReleaseInfo};
-use eframe::egui::{self, RichText, Stroke};
+use eframe::egui::{self, Color32, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -17,6 +21,9 @@ enum Tab {
     Quick,
     Custom,
     Scan,
+    Speed,
+    Enhance,
+    Topology,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -29,20 +36,35 @@ enum CustomTab {
     Profil,
 }
 
+#[derive(Clone)]
+enum TopoSel {
+    Branch(TopoBranch),
+    Node(TopoNode),
+}
+
 enum Msg {
     Log(String),
     Ports(Vec<(String, String, bool)>),
     Scan(Vec<FoundDevice>),
+    SpeedStage(String, f32),
+    SpeedDone(SpeedResult),
+    Topo(TopoTree),
+    Traffic(String, f64, f64),
+    Health(u8, u8, String),
     UpdateAvailable(ReleaseInfo),
     UpdateProgress(usize, Option<usize>),
     UpdateError(String),
+    AuthOk,
+    AuthErr(String),
     Done,
 }
 
 struct App {
     tab: Tab,
+    tab_at: Instant,
     ctab: CustomTab,
-    sfx: bool,
+    theme: Theme,
+    sb_collapsed: bool,
     h: String,
     pt: String,
     tls: bool,
@@ -73,6 +95,19 @@ struct App {
     sel_dev: usize,
     rst_step: u8,
     rst_txt: String,
+    spd_stage: String,
+    spd_prog: f32,
+    spd_res: Option<SpeedResult>,
+    topo: Option<TopoTree>,
+    topo_auto: bool,
+    topo_last: Instant,
+    topo_pan: Vec2,
+    topo_zoom: f32,
+    topo_offs: HashMap<String, Vec2>,
+    topo_sel: Option<TopoSel>,
+    topo_traffic: Option<(String, f64, f64)>,
+    health: Option<(u8, u8, String)>,
+    health_at: Instant,
     logs: Vec<String>,
     toast: String,
     toast_at: Instant,
@@ -82,6 +117,13 @@ struct App {
     upd_tot: Option<usize>,
     upd_err: Option<String>,
     upd_started: bool,
+    upd_t0: Instant,
+    authed: bool,
+    auth_has_acc: bool,
+    auth_u: String,
+    auth_p: String,
+    auth_p2: String,
+    auth_err: String,
     rx: Receiver<Msg>,
     tx: Sender<Msg>,
 }
@@ -92,11 +134,19 @@ impl App {
             .unwrap_or_default();
         let tls = cfg.tls.unwrap_or(false);
         let pt = cfg.port.unwrap_or(if tls { 8729 } else { 8728 }).to_string();
+        let saved_theme = match cfg.theme.as_deref() {
+            Some("Christmas") => Theme::Christmas,
+            Some("Liquid Glass") => Theme::LiquidGlass,
+            _ => Theme::Default,
+        };
+        let saved_sb = cfg.sidebar_collapsed.unwrap_or(false);
         let (tx, rx) = mpsc::channel();
         Self {
             tab: Tab::Quick,
+            tab_at: Instant::now(),
             ctab: CustomTab::PortIp,
-            sfx: true,
+            theme: saved_theme,
+            sb_collapsed: saved_sb,
             h: cfg.host.unwrap_or_else(|| "192.168.88.1".to_string()),
             pt,
             tls,
@@ -127,6 +177,19 @@ impl App {
             sel_dev: 0,
             rst_step: 0,
             rst_txt: String::new(),
+            spd_stage: "Siap".to_string(),
+            spd_prog: 0.0,
+            spd_res: None,
+            topo: None,
+            topo_auto: false,
+            topo_last: Instant::now(),
+            topo_pan: Vec2::ZERO,
+            topo_zoom: 1.0,
+            topo_offs: HashMap::new(),
+            topo_sel: None,
+            topo_traffic: None,
+            health: None,
+            health_at: Instant::now() - std::time::Duration::from_secs(10),
             logs: vec![format!("v{} siap.", current_version())],
             toast: String::new(),
             toast_at: Instant::now(),
@@ -136,19 +199,70 @@ impl App {
             upd_tot: None,
             upd_err: None,
             upd_started: false,
+            upd_t0: Instant::now(),
+            authed: false,
+            auth_has_acc: has_account(),
+            auth_u: String::new(),
+            auth_p: String::new(),
+            auth_p2: String::new(),
+            auth_err: String::new(),
             rx,
             tx,
         }
     }
 
+    fn set_tab(&mut self, t: Tab) {
+        if self.tab != t {
+            self.tab = t;
+            self.tab_at = Instant::now();
+        }
+    }
+
+    fn save_ui_prefs(&self) {
+        let nc = LocalConfig {
+            host: Some(self.h.clone()),
+            port: Some(self.port_num()),
+            user: Some(self.u.clone()),
+            tls: Some(self.tls),
+            theme: Some(self.theme.label().to_string()),
+            sidebar_collapsed: Some(self.sb_collapsed),
+        };
+        let ek = if self.ek.is_empty() { None } else { Some(self.ek.as_str()) };
+        let _ = save_local_config(&self.cp, &self.pr, &nc, ek);
+    }
+
+    fn fetch_branch_traffic(&mut self, ctx: &egui::Context, iface: String) {
+        let (h, pt, tls, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.u.clone(), self.pw.clone());
+        let tx = self.tx.clone();
+        let c = ctx.clone();
+        thread::spawn(move || {
+            if let Ok(mut cl) = connect_api(&h, pt, tls, &u, &pw) {
+                if let Ok((rx, tx_m)) = cl.monitor_traffic(&iface) {
+                    let _ = tx.send(Msg::Traffic(iface, rx, tx_m));
+                    c.request_repaint();
+                }
+            }
+        });
+    }
+
+    fn fetch_health(&mut self, ctx: &egui::Context) {
+        self.health_at = Instant::now();
+        let (h, pt, tls, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.u.clone(), self.pw.clone());
+        let tx = self.tx.clone();
+        let c = ctx.clone();
+        thread::spawn(move || {
+            if let Ok(mut cl) = connect_api(&h, pt, tls, &u, &pw) {
+                if let Ok((cpu, ram, up)) = cl.get_health_metrics() {
+                    let _ = tx.send(Msg::Health(cpu, ram, up));
+                    c.request_repaint();
+                }
+            }
+        });
+    }
+
     fn log(&mut self, s: impl Into<String>) {
         let msg = s.into();
-        if msg.starts_with("[OK]") {
-            play_sfx(self.sfx, Sfx::Ok);
-            self.toast = msg.clone();
-            self.toast_at = Instant::now();
-        } else if msg.starts_with("[ERR]") {
-            play_sfx(self.sfx, Sfx::Err);
+        if msg.starts_with("[OK]") || msg.starts_with("[ERR]") {
             self.toast = msg.clone();
             self.toast_at = Instant::now();
         }
@@ -190,13 +304,29 @@ impl App {
             c.request_repaint();
         });
     }
+
+    fn trigger_topo_refresh(&mut self, ctx: &egui::Context) {
+        let (h, pt, tls, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.u.clone(), self.pw.clone());
+        self.topo_last = Instant::now();
+        self.spawn(ctx, move |tx| match fetch_live_topology(&h, pt, tls, &u, &pw) {
+            Ok(t) => {
+                let _ = tx.send(Msg::Log(format!("[OK] Topologi dimuat ({} cabang).", t.branches.len())));
+                let _ = tx.send(Msg::Topo(t));
+            }
+            Err(e) => {
+                let _ = tx.send(Msg::Log(format!("[ERR] {e}")));
+            }
+        });
+    }
 }
 
 pub fn run_gui(cp: &Path, pr: &str, ek: Option<&str>) -> Result<(), String> {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([780.0, 620.0])
-            .with_min_inner_size([660.0, 520.0]),
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_inner_size([960.0, 680.0])
+            .with_min_inner_size([760.0, 560.0]),
         ..Default::default()
     };
     let cp = cp.to_path_buf();
@@ -206,7 +336,7 @@ pub fn run_gui(cp: &Path, pr: &str, ek: Option<&str>) -> Result<(), String> {
         "MikroTik Control",
         opts,
         Box::new(move |cc| {
-            setup_style(&cc.egui_ctx);
+            apply_visuals(&cc.egui_ctx, &PAL_DEFAULT);
             let app = App::new(cp, pr, ek);
             let tx = app.tx.clone();
             let c = cc.egui_ctx.clone();
@@ -222,25 +352,31 @@ pub fn run_gui(cp: &Path, pr: &str, ek: Option<&str>) -> Result<(), String> {
     .map_err(|e| format!("GUI error: {e}"))
 }
 
-fn setup_style(ctx: &egui::Context) {
+fn apply_visuals(ctx: &egui::Context, pal: &Palette) {
     let mut v = egui::Visuals::dark();
-    v.window_fill = BG;
-    v.panel_fill = BG;
-    v.extreme_bg_color = ELEV;
+    let r = Rounding::same(RAD);
+    v.window_fill = Color32::TRANSPARENT;
+    v.panel_fill = Color32::TRANSPARENT;
+    v.extreme_bg_color = pal.elev;
     v.window_stroke = Stroke::NONE;
-    v.widgets.noninteractive.bg_fill = CARD;
+    v.window_rounding = Rounding::same(WIN_RAD);
+    v.widgets.noninteractive.bg_fill = pal.card;
     v.widgets.noninteractive.bg_stroke = Stroke::NONE;
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, MUTED);
-    v.widgets.inactive.bg_fill = BTN;
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, pal.muted);
+    v.widgets.noninteractive.rounding = r;
+    v.widgets.inactive.bg_fill = pal.btn;
     v.widgets.inactive.bg_stroke = Stroke::NONE;
-    v.widgets.inactive.fg_stroke = Stroke::new(1.0, WHITE);
-    v.widgets.hovered.bg_fill = BTN_H;
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0, pal.white);
+    v.widgets.inactive.rounding = r;
+    v.widgets.hovered.bg_fill = pal.btn_h;
     v.widgets.hovered.bg_stroke = Stroke::NONE;
-    v.widgets.hovered.fg_stroke = Stroke::new(1.0, WHITE);
-    v.widgets.active.bg_fill = BTN_A;
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0, pal.white);
+    v.widgets.hovered.rounding = r;
+    v.widgets.active.bg_fill = pal.btn_a;
     v.widgets.active.bg_stroke = Stroke::NONE;
-    v.widgets.active.fg_stroke = Stroke::new(1.0, WHITE);
-    v.selection.bg_fill = BTN_A;
+    v.widgets.active.fg_stroke = Stroke::new(1.0, pal.white);
+    v.widgets.active.rounding = r;
+    v.selection.bg_fill = pal.btn_a;
     v.selection.stroke = Stroke::NONE;
     ctx.set_visuals(v);
 
@@ -267,7 +403,20 @@ fn parse_cidr(cidr: &str) -> Result<(String, String, String), String> {
     Ok((ip.to_string(), format!("{b}.0/24"), format!("{b}.10-{b}.254")))
 }
 
+fn fmt_eta(secs: f64) -> String {
+    let s = secs.ceil().max(0.0) as u64;
+    if s >= 60 {
+        format!("{}m {}s", s / 60, s % 60)
+    } else {
+        format!("{s}s")
+    }
+}
+
 impl eframe::App for App {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(m) = self.rx.try_recv() {
             match m {
@@ -278,6 +427,14 @@ impl eframe::App for App {
                     self.sel_dev = 0;
                     self.rst_step = 0;
                 }
+                Msg::SpeedStage(st, pg) => {
+                    self.spd_stage = st;
+                    self.spd_prog = pg;
+                }
+                Msg::SpeedDone(res) => self.spd_res = Some(res),
+                Msg::Topo(t) => self.topo = Some(t),
+                Msg::Traffic(iface, rx, tx) => self.topo_traffic = Some((iface, rx, tx)),
+                Msg::Health(cpu, ram, up) => self.health = Some((cpu, ram, up)),
                 Msg::UpdateAvailable(rel) => {
                     self.upd_info = Some(rel);
                     self.upd_err = None;
@@ -287,186 +444,383 @@ impl eframe::App for App {
                     self.upd_tot = tot;
                 }
                 Msg::UpdateError(e) => {
-                    play_sfx(self.sfx, Sfx::Err);
                     self.upd_err = Some(e);
                     self.upd_started = false;
+                }
+                Msg::AuthOk => {
+                    self.authed = true;
+                    self.auth_has_acc = true;
+                    self.auth_err.clear();
+                    self.auth_p.clear();
+                    self.auth_p2.clear();
+                }
+                Msg::AuthErr(e) => {
+                    self.auth_err = e;
                 }
                 Msg::Done => self.busy = false,
             }
         }
 
-        if let Some(rel) = self.upd_info.clone() {
-            if !self.upd_started && self.upd_err.is_none() {
-                self.upd_started = true;
-                let tx = self.tx.clone();
-                let c = ctx.clone();
-                let rel_clone = rel.clone();
-                thread::spawn(move || {
-                    let res = download_and_apply_update(&rel_clone, |got, tot| {
-                        let _ = tx.send(Msg::UpdateProgress(got, tot));
-                        c.request_repaint();
-                    });
-                    if let Err(e) = res {
-                        let _ = tx.send(Msg::UpdateError(e));
-                        c.request_repaint();
-                    }
-                });
-            }
+        let pal = match self.theme {
+            Theme::Default => PAL_DEFAULT,
+            Theme::Christmas => PAL_CHRISTMAS,
+            Theme::LiquidGlass => PAL_LIQUID,
+        };
+        let xmas_t = ctx.animate_bool_with_time(egui::Id::new("theme_t"), self.theme == Theme::Christmas, 0.24);
+        let xmas = self.theme != Theme::Default;
+        apply_visuals(ctx, &pal);
 
-            egui::CentralPanel::default()
-                .frame(egui::Frame::none().fill(BG).inner_margin(28.0))
-                .show(ctx, |ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(96.0);
-                        card().show(ui, |ui| {
-                            ui.set_min_width(440.0);
-                            ui.label(RichText::new("UPDATE WAJIB").size(20.0).strong().color(WHITE));
-                            ui.label(
-                                RichText::new(format!("{} tersedia (saat ini v{})", rel.tag, current_version()))
-                                    .size(13.0)
-                                    .color(MUTED),
-                            );
-                            ui.add_space(16.0);
-                            let mb_got = self.upd_got as f64 / 1_048_576.0;
-                            if let Some(tot) = self.upd_tot {
-                                let target = (self.upd_got as f32 / tot.max(1) as f32).clamp(0.0, 1.0);
-                                let smooth = ctx.animate_value_with_time(egui::Id::new("upd_p"), target, 0.14);
-                                let mb_tot = tot as f64 / 1_048_576.0;
-                                ui.add(
-                                    egui::ProgressBar::new(smooth)
-                                        .fill(BTN_A)
-                                        .text(RichText::new(format!("{mb_got:.2} / {mb_tot:.2} MB")).color(WHITE)),
-                                );
-                            } else {
-                                ui.label(RichText::new(format!("Mengunduh delta... {mb_got:.2} MB")).color(WHITE));
-                            }
-                            ui.add_space(12.0);
-                            if let Some(err) = &self.upd_err {
-                                ui.label(RichText::new(format!("[ERR] {err}")).color(MUTED));
-                                ui.add_space(8.0);
-                                if pro_btn(ui, "upd_retry", "Coba Lagi", true, self.sfx) {
-                                    self.upd_err = None;
-                                }
-                            } else {
-                                ui.horizontal(|ui| {
-                                    pulse_dot(ui, true);
-                                    ui.label(RichText::new("Mengunduh & restart otomatis...").size(12.0).color(MUTED));
-                                });
-                            }
-                        });
-                    });
-                });
-            return;
+        if self.authed && self.health_at.elapsed().as_secs() >= 6 {
+            self.fetch_health(ctx);
+        }
+        if self.tab == Tab::Topology && self.topo_auto && !self.busy && self.topo_last.elapsed().as_secs() >= 5 {
+            self.trigger_topo_refresh(ctx);
+        }
+        if self.tab == Tab::Topology && self.topo_auto {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(BG).inner_margin(20.0))
+            .frame(egui::Frame::none().fill(Color32::TRANSPARENT))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new("MIKROTIK CONTROL").size(19.0).strong().color(WHITE));
-                        ui.label(RichText::new(format!("v{}  RouterOS", current_version())).size(11.5).color(MUTED));
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if nav_pill(ui, "nav_exit", false, "Exit", self.sfx) {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                        if nav_pill(ui, "nav_sfx", self.sfx, if self.sfx { "SFX On" } else { "SFX Off" }, self.sfx) {
-                            self.sfx = !self.sfx;
-                        }
-                        if nav_pill(ui, "nav_scan", self.tab == Tab::Scan, "Scan All", self.sfx) {
-                            self.tab = Tab::Scan;
-                        }
-                        if nav_pill(ui, "nav_custom", self.tab == Tab::Custom, "Custom Setup", self.sfx) {
-                            self.tab = Tab::Custom;
-                        }
-                        if nav_pill(ui, "nav_quick", self.tab == Tab::Quick, "Quick Setup", self.sfx) {
-                            self.tab = Tab::Quick;
-                        }
-                    });
-                });
+                let win_rect = ui.max_rect();
+                ui.painter().rect_filled(win_rect, Rounding::same(WIN_RAD), pal.bg);
+                draw_liquid_bg(ctx, ui.painter(), win_rect, self.theme == Theme::LiquidGlass);
+                draw_snow(ctx, ui.painter(), win_rect, xmas_t);
 
-                ui.add_space(12.0);
-
-                card().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Host").color(MUTED).size(12.0));
-                        ui.add(egui::TextEdit::singleline(&mut self.h).desired_width(118.0));
-                        ui.label(RichText::new("Port").color(MUTED).size(12.0));
-                        ui.add(egui::TextEdit::singleline(&mut self.pt).desired_width(50.0));
-                        if ui.checkbox(&mut self.tls, RichText::new("TLS").color(WHITE).size(12.0)).changed() {
-                            self.pt = if self.tls { "8729" } else { "8728" }.to_string();
-                            play_sfx(self.sfx, Sfx::Click);
+                egui::Frame::none()
+                    .fill(Color32::TRANSPARENT)
+                    .rounding(Rounding::same(WIN_RAD))
+                    .inner_margin(12.0)
+                    .show(ui, |ui| {
+                        let drag_bar = ui.horizontal(|ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(RichText::new("MIKROTIK CONTROL").size(12.0).strong().color(pal.muted));
+                            if let Some((cpu, ram, up)) = &self.health {
+                                ui.add_space(12.0);
+                                ui.label(
+                                    RichText::new(format!("CPU {cpu}%  |  RAM {ram}%  |  Up {up}"))
+                                        .size(11.0)
+                                        .color(pal.accent),
+                                );
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if win_ctrl_btn(ui, "wc_x", "x", &pal) {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+                                if win_ctrl_btn(ui, "wc_m", "[]", &pal) {
+                                    let mx = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!mx));
+                                }
+                                if win_ctrl_btn(ui, "wc_n", "-", &pal) {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                                }
+                            });
+                        });
+                        let drag_resp = ui.interact(drag_bar.response.rect, egui::Id::new("win_drag"), Sense::drag());
+                        if drag_resp.dragged() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                         }
-                        ui.label(RichText::new("User").color(MUTED).size(12.0));
-                        ui.add(egui::TextEdit::singleline(&mut self.u).desired_width(82.0));
-                        ui.label(RichText::new("Pass").color(MUTED).size(12.0));
-                        ui.add(egui::TextEdit::singleline(&mut self.pw).password(true).desired_width(96.0));
-                    });
-                });
 
-                ui.add_space(12.0);
+                        ui.add_space(6.0);
 
-                match self.tab {
-                    Tab::Quick => self.ui_quick(ui, ctx),
-                    Tab::Custom => self.ui_custom(ui, ctx),
-                    Tab::Scan => self.ui_scan(ui, ctx),
-                }
+                        if let Some(rel) = self.upd_info.clone() {
+                            self.ui_update(ui, ctx, &rel, &pal);
+                            return;
+                        }
 
-                ui.add_space(12.0);
+                        if !self.authed {
+                            self.ui_auth(ui, ctx, &pal);
+                            return;
+                        }
 
-                card().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        pulse_dot(ui, self.busy);
-                        let st = if self.busy { "Memproses..." } else { "Aktivitas" };
-                        ui.label(RichText::new(st).color(WHITE).size(12.5).strong());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let age = self.toast_at.elapsed().as_secs_f32();
-                            toast_bar(ui, &self.toast, age);
+                        let sb_anim = ctx.animate_bool_with_time(egui::Id::new("sb_col"), self.sb_collapsed, 0.18);
+                        let sb_w = 204.0 - sb_anim * (204.0 - 64.0);
+
+                        ui.horizontal_top(|ui| {
+                            egui::Frame::none()
+                                .fill(pal.card)
+                                .rounding(Rounding::same(RAD))
+                                .inner_margin(10.0)
+                                .show(ui, |ui| {
+                                    ui.set_min_width(sb_w - 20.0);
+                                    ui.set_max_width(sb_w - 20.0);
+                                    ui.set_min_height(ui.available_height());
+                                    let iw = ui.available_width();
+
+                                    ui.horizontal(|ui| {
+                                        draw_logo(ui, 32.0, &pal, xmas);
+                                        if !self.sb_collapsed {
+                                            ui.vertical(|ui| {
+                                                ui.label(RichText::new("MIKROTIK").size(13.5).strong().color(pal.white));
+                                                ui.label(RichText::new(format!("v{}", current_version())).size(10.5).color(pal.muted));
+                                            });
+                                        }
+                                    });
+
+                                    ui.add_space(8.0);
+                                    let cl = if self.sb_collapsed { ">" } else { "<" };
+                                    if side_item(ui, "sb_tog", false, cl, "Kecilkan", self.sb_collapsed, iw, &pal, xmas) {
+                                        self.sb_collapsed = !self.sb_collapsed;
+                                        self.save_ui_prefs();
+                                    }
+
+                                    ui.add_space(8.0);
+                                    for (id, t, code, lbl) in [
+                                        ("sb_q", Tab::Quick, "QK", "Quick Setup"),
+                                        ("sb_c", Tab::Custom, "CS", "Custom Setup"),
+                                        ("sb_s", Tab::Scan, "SC", "Scan All"),
+                                        ("sb_sp", Tab::Speed, "SP", "Speed Test"),
+                                        ("sb_en", Tab::Enhance, "EN", "Enhance"),
+                                        ("sb_tp", Tab::Topology, "TP", "Topology"),
+                                    ] {
+                                        if side_item(ui, id, self.tab == t, code, lbl, self.sb_collapsed, iw, &pal, xmas) {
+                                            self.set_tab(t);
+                                        }
+                                    }
+
+                                    ui.add_space(12.0);
+                                    let th_lbl = self.theme.label();
+                                    if side_item(ui, "sb_th", self.theme != Theme::Default, "TH", th_lbl, self.sb_collapsed, iw, &pal, xmas) {
+                                        self.theme = self.theme.next();
+                                        self.save_ui_prefs();
+                                    }
+                                    if side_item(ui, "sb_lo", false, "LO", "Logout", self.sb_collapsed, iw, &pal, xmas) {
+                                        self.authed = false;
+                                    }
+                                    if side_item(ui, "sb_ex", false, "EX", "Exit", self.sb_collapsed, iw, &pal, xmas) {
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                    }
+                                });
+
+                            ui.add_space(10.0);
+
+                            ui.vertical(|ui| {
+                                ui.set_min_width(ui.available_width());
+
+                                card(&pal).show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("Host").color(pal.muted).size(12.0));
+                                        ui.add(egui::TextEdit::singleline(&mut self.h).desired_width(114.0));
+                                        ui.label(RichText::new("Port").color(pal.muted).size(12.0));
+                                        ui.add(egui::TextEdit::singleline(&mut self.pt).desired_width(48.0));
+                                        if ui.checkbox(&mut self.tls, RichText::new("TLS").color(pal.white).size(12.0)).changed() {
+                                            self.pt = if self.tls { "8729" } else { "8728" }.to_string();
+                                        }
+                                        ui.label(RichText::new("User").color(pal.muted).size(12.0));
+                                        ui.add(egui::TextEdit::singleline(&mut self.u).desired_width(78.0));
+                                        ui.label(RichText::new("Pass").color(pal.muted).size(12.0));
+                                        ui.add(egui::TextEdit::singleline(&mut self.pw).password(true).desired_width(92.0));
+                                    });
+                                });
+
+                                let t_age = (self.tab_at.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0);
+                                let slide = (1.0 - ease_out(t_age)) * 12.0;
+                                if t_age < 1.0 {
+                                    ctx.request_repaint();
+                                }
+                                ui.add_space(10.0 + slide);
+
+                                match self.tab {
+                                    Tab::Quick => self.ui_quick(ui, ctx, &pal, xmas),
+                                    Tab::Custom => self.ui_custom(ui, ctx, &pal, xmas),
+                                    Tab::Scan => self.ui_scan(ui, ctx, &pal),
+                                    Tab::Speed => self.ui_speed(ui, ctx, &pal),
+                                    Tab::Enhance => self.ui_enhance(ui, ctx, &pal),
+                                    Tab::Topology => self.ui_topology(ui, ctx, &pal),
+                                }
+
+                                ui.add_space(10.0);
+
+                                card(&pal).show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        pulse_dot(ui, self.busy, &pal);
+                                        let st = if self.busy { "Memproses..." } else { "Aktivitas" };
+                                        ui.label(RichText::new(st).color(pal.white).size(12.5).strong());
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            let age = self.toast_at.elapsed().as_secs_f32();
+                                            toast_bar(ui, &self.toast, age, &pal);
+                                        });
+                                    });
+                                    egui::ScrollArea::vertical().max_height(82.0).stick_to_bottom(true).show(ui, |ui| {
+                                        for ln in &self.logs {
+                                            ui.label(RichText::new(ln).color(pal.muted).size(11.5));
+                                        }
+                                    });
+                                });
+                            });
                         });
                     });
-                    egui::ScrollArea::vertical().max_height(105.0).stick_to_bottom(true).show(ui, |ui| {
-                        for ln in &self.logs {
-                            ui.label(RichText::new(ln).color(MUTED).size(11.5));
-                        }
-                    });
-                });
             });
     }
 }
 
+fn win_ctrl_btn(ui: &mut egui::Ui, id_s: &str, lbl: &str, pal: &Palette) -> bool {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(26.0, 22.0), Sense::click());
+    let bg = if resp.hovered() { pal.btn_h } else { pal.card };
+    ui.painter().rect_filled(r, Rounding::same(6.0), bg);
+    let g = ui.painter().layout_no_wrap(lbl.to_string(), egui::FontId::monospace(11.0), pal.white);
+    ui.painter().galley(Pos2::new(r.center().x - g.size().x * 0.5, r.center().y - g.size().y * 0.5), g, pal.white);
+    let _ = id_s;
+    resp.clicked()
+}
+
 impl App {
-    fn ui_quick(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn ui_auth(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Palette) {
+        ui.vertical_centered(|ui| {
+            ui.add_space(90.0);
+            card(pal).show(ui, |ui| {
+                ui.set_min_width(360.0);
+                let title = if self.auth_has_acc { "LOGIN" } else { "REGISTER (RSA-2048)" };
+                ui.label(RichText::new(title).size(19.0).strong().color(pal.white));
+                ui.label(
+                    RichText::new("Kredensial dienkripsi RSA lokal di perangkat ini")
+                        .size(11.5)
+                        .color(pal.muted),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Username").color(pal.muted).size(12.5));
+                    ui.add(egui::TextEdit::singleline(&mut self.auth_u).desired_width(210.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Password").color(pal.muted).size(12.5));
+                    ui.add(egui::TextEdit::singleline(&mut self.auth_p).password(true).desired_width(210.0));
+                });
+                if !self.auth_has_acc {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Confirm ").color(pal.muted).size(12.5));
+                        ui.add(egui::TextEdit::singleline(&mut self.auth_p2).password(true).desired_width(210.0));
+                    });
+                }
+                if !self.auth_err.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(&self.auth_err).color(pal.accent).size(12.0));
+                }
+                ui.add_space(10.0);
+                let btn_lbl = if self.auth_has_acc { "Masuk" } else { "Daftar & Enkripsi RSA" };
+                if pro_btn(ui, "auth_go", btn_lbl, !self.busy, pal) {
+                    let (u, p, p2, has) = (self.auth_u.clone(), self.auth_p.clone(), self.auth_p2.clone(), self.auth_has_acc);
+                    if !has && p != p2 {
+                        self.auth_err = "Konfirmasi password tidak cocok.".to_string();
+                    } else {
+                        self.auth_err.clear();
+                        self.spawn(ctx, move |tx| {
+                            if has {
+                                match verify_login(&u, &p) {
+                                    Ok(true) => { let _ = tx.send(Msg::AuthOk); }
+                                    Ok(false) => { let _ = tx.send(Msg::AuthErr("Username atau password salah.".to_string())); }
+                                    Err(e) => { let _ = tx.send(Msg::AuthErr(e)); }
+                                }
+                            } else {
+                                match register_local(&u, &p) {
+                                    Ok(_) => { let _ = tx.send(Msg::AuthOk); }
+                                    Err(e) => { let _ = tx.send(Msg::AuthErr(e)); }
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+        });
+    }
+
+    fn ui_update(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rel: &ReleaseInfo, pal: &Palette) {
+        if !self.upd_started && self.upd_err.is_none() {
+            self.upd_started = true;
+            self.upd_t0 = Instant::now();
+            let tx = self.tx.clone();
+            let c = ctx.clone();
+            let rc = rel.clone();
+            thread::spawn(move || {
+                let res = download_and_apply_update(&rc, |got, tot| {
+                    let _ = tx.send(Msg::UpdateProgress(got, tot));
+                    c.request_repaint();
+                });
+                if let Err(e) = res {
+                    let _ = tx.send(Msg::UpdateError(e));
+                    c.request_repaint();
+                }
+            });
+        }
+
+        ui.vertical_centered(|ui| {
+            ui.add_space(90.0);
+            card(pal).show(ui, |ui| {
+                ui.set_min_width(460.0);
+                ui.label(RichText::new("UPDATE WAJIB").size(20.0).strong().color(pal.white));
+                ui.label(RichText::new(format!("{} tersedia (saat ini v{})", rel.tag, current_version())).size(13.0).color(pal.muted));
+                ui.add_space(14.0);
+                let el = self.upd_t0.elapsed().as_secs_f64().max(0.1);
+                let bps = self.upd_got as f64 / el;
+                let spd = if bps >= 1_048_576.0 {
+                    format!("{:.2} MB/s", bps / 1_048_576.0)
+                } else {
+                    format!("{:.0} KB/s", bps / 1024.0)
+                };
+                let mg = self.upd_got as f64 / 1_048_576.0;
+                if let Some(tot) = self.upd_tot {
+                    let tgt = (self.upd_got as f32 / tot.max(1) as f32).clamp(0.0, 1.0);
+                    let sm = ctx.animate_value_with_time(egui::Id::new("upd_p"), tgt, 0.14);
+                    let mt = tot as f64 / 1_048_576.0;
+                    let eta = if bps > 100.0 && tot > self.upd_got {
+                        fmt_eta((tot - self.upd_got) as f64 / bps)
+                    } else {
+                        "0s".to_string()
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(sm)
+                            .rounding(Rounding::same(RAD))
+                            .fill(pal.btn_h)
+                            .text(RichText::new(format!("{mg:.2} / {mt:.2} MB  |  {spd}  |  ETA {eta}")).color(pal.white)),
+                    );
+                } else {
+                    ui.label(RichText::new(format!("Mengunduh... {mg:.2} MB ({spd})")).color(pal.white));
+                }
+                ui.add_space(10.0);
+                if let Some(err) = &self.upd_err {
+                    ui.label(RichText::new(format!("[ERR] {err}")).color(pal.muted));
+                    if pro_btn(ui, "upd_retry", "Coba Lagi", true, pal) {
+                        self.upd_err = None;
+                    }
+                } else {
+                    ui.horizontal(|ui| {
+                        pulse_dot(ui, true, pal);
+                        ui.label(RichText::new("Mengunduh delta & restart otomatis...").size(12.0).color(pal.muted));
+                    });
+                }
+            });
+        });
+    }
+
+    fn ui_quick(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Palette, xmas: bool) {
         let plist = self.port_list();
-        card().show(ui, |ui| {
-            ui.label(RichText::new("Quick Setup").size(15.0).strong().color(WHITE));
-            ui.label(RichText::new("IP dinamis WAN & DHCP Server LAN otomatis").size(12.0).color(MUTED));
+        card(pal).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new("Quick Setup").size(16.0).strong().color(pal.white));
+            ui.label(RichText::new("IP dinamis WAN & DHCP Server LAN otomatis").size(12.0).color(pal.muted));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("WAN").color(MUTED).size(12.5));
-                dropdown(ui, "q_wan_dd", &mut self.wan, &plist, 110.0, self.sfx);
-                ui.label(RichText::new("LAN IP").color(MUTED).size(12.5));
+                ui.label(RichText::new("WAN").color(pal.muted).size(12.5));
+                dropdown(ui, "q_wan_dd", &mut self.wan, &plist, 110.0, pal, xmas);
+                ui.label(RichText::new("LAN IP").color(pal.muted).size(12.5));
                 ui.add(egui::TextEdit::singleline(&mut self.lan_cidr).desired_width(130.0));
             });
             ui.add_space(10.0);
-            if pro_btn(ui, "q_go", "Auto Setup & Internet", !self.busy, self.sfx) {
+            if pro_btn(ui, "q_go", "Auto Setup & Internet", !self.busy, pal) {
                 let (h, pt, tls, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.u.clone(), self.pw.clone());
                 let (wan, cidr) = (self.wan.clone(), self.lan_cidr.clone());
                 self.spawn(ctx, move |tx| {
                     let _ = tx.send(Msg::Log(format!("Menghubungkan ke {h}:{pt}...")));
                     let mut c = match connect_api(&h, pt, tls, &u, &pw) {
                         Ok(x) => x,
-                        Err(e) => {
-                            let _ = tx.send(Msg::Log(format!("[ERR] {e}")));
-                            return;
-                        }
+                        Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); return; }
                     };
                     let (gw, net, rng) = match parse_cidr(&cidr) {
                         Ok(v) => v,
-                        Err(e) => {
-                            let _ = tx.send(Msg::Log(format!("[ERR] {e}")));
-                            return;
-                        }
+                        Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); return; }
                     };
                     let ifs = c.list_interfaces().unwrap_or_default();
                     let lans: Vec<String> = ifs
@@ -486,18 +840,14 @@ impl App {
                         return;
                     }
                     let ok = c.ping_test("8.8.8.8").unwrap_or(false);
-                    let msg = if ok {
-                        "[OK] Quick Setup selesai. Internet aktif."
-                    } else {
-                        "[OK] Quick Setup selesai. Cek kabel WAN."
-                    };
+                    let msg = if ok { "[OK] Quick Setup selesai. Internet aktif." } else { "[OK] Quick Setup selesai. Cek kabel WAN." };
                     let _ = tx.send(Msg::Log(msg.to_string()));
                 });
             }
         });
     }
 
-    fn ui_custom(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn ui_custom(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Palette, xmas: bool) {
         ui.horizontal(|ui| {
             for (id, t, lbl) in [
                 ("ct_port", CustomTab::PortIp, "Port & IP"),
@@ -507,7 +857,7 @@ impl App {
                 ("ct_rst", CustomTab::Reset, "Reset"),
                 ("ct_prf", CustomTab::Profil, "Profil"),
             ] {
-                if nav_pill(ui, id, self.ctab == t, lbl, self.sfx) {
+                if nav_pill(ui, id, self.ctab == t, lbl, pal, xmas) {
                     self.ctab = t;
                 }
             }
@@ -515,200 +865,220 @@ impl App {
         ui.add_space(8.0);
 
         let plist = self.port_list();
-        card().show(ui, |ui| match self.ctab {
-            CustomTab::PortIp => {
-                ui.horizontal(|ui| {
-                    if pro_btn(ui, "c_load_p", "Load Ports", !self.busy, self.sfx) {
-                        let (h, pt, tls, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.u.clone(), self.pw.clone());
-                        self.spawn(ctx, move |tx| match connect_api(&h, pt, tls, &u, &pw) {
-                            Ok(mut c) => match c.list_interfaces() {
-                                Ok(ps) => {
-                                    let _ = tx.send(Msg::Log(format!("[OK] {} port ditemukan.", ps.len())));
-                                    let _ = tx.send(Msg::Ports(ps));
-                                }
-                                Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); }
-                            },
-                            Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); }
-                        });
-                    }
-                    ui.label(RichText::new("Port").color(MUTED));
-                    dropdown(ui, "c_port_dd", &mut self.iface, &plist, 115.0, self.sfx);
-                    ui.label(RichText::new("Mode").color(MUTED));
-                    let modes = vec!["Dinamis (DHCP)".into(), "Statis".into()];
-                    dropdown(ui, "c_mode_dd", &mut self.ip_mode, &modes, 130.0, self.sfx);
-                });
-                if self.ip_mode == "Statis" {
+        card(pal).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            match self.ctab {
+                CustomTab::PortIp => {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("IP/CIDR").color(MUTED));
-                        ui.add(egui::TextEdit::singleline(&mut self.static_cidr).desired_width(130.0));
-                        ui.label(RichText::new("GW").color(MUTED));
-                        ui.add(egui::TextEdit::singleline(&mut self.static_gw).desired_width(110.0));
-                        ui.checkbox(&mut self.dhcp_srv, RichText::new("DHCP Server").color(WHITE));
+                        if pro_btn(ui, "c_load_p", "Load Ports", !self.busy, pal) {
+                            let (h, pt, tls, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.u.clone(), self.pw.clone());
+                            self.spawn(ctx, move |tx| match connect_api(&h, pt, tls, &u, &pw) {
+                                Ok(mut c) => match c.list_interfaces() {
+                                    Ok(ps) => {
+                                        let _ = tx.send(Msg::Log(format!("[OK] {} port ditemukan.", ps.len())));
+                                        let _ = tx.send(Msg::Ports(ps));
+                                    }
+                                    Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); }
+                                },
+                                Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); }
+                            });
+                        }
+                        ui.label(RichText::new("Port").color(pal.muted));
+                        dropdown(ui, "c_port_dd", &mut self.iface, &plist, 115.0, pal, xmas);
+                        ui.label(RichText::new("Mode").color(pal.muted));
+                        let modes = vec!["Dinamis (DHCP)".into(), "Statis".into()];
+                        dropdown(ui, "c_mode_dd", &mut self.ip_mode, &modes, 130.0, pal, xmas);
                     });
+                    if self.ip_mode == "Statis" {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("IP/CIDR").color(pal.muted));
+                            ui.add(egui::TextEdit::singleline(&mut self.static_cidr).desired_width(130.0));
+                            ui.label(RichText::new("GW").color(pal.muted));
+                            ui.add(egui::TextEdit::singleline(&mut self.static_gw).desired_width(110.0));
+                            ui.checkbox(&mut self.dhcp_srv, RichText::new("DHCP Server").color(pal.white));
+                        });
+                    }
+                    if pro_btn(ui, "c_apply_p", "Terapkan Port", !self.busy, pal) {
+                        let (h, pt, tls, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.u.clone(), self.pw.clone());
+                        let (iface, dyn_ip, cidr, gw, dhs) = (self.iface.clone(), self.ip_mode == "Dinamis (DHCP)", self.static_cidr.clone(), self.static_gw.clone(), self.dhcp_srv);
+                        self.spawn(ctx, move |tx| {
+                            let mut c = match connect_api(&h, pt, tls, &u, &pw) {
+                                Ok(x) => x,
+                                Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); return; }
+                            };
+                            let res = if dyn_ip {
+                                c.set_dhcp_client(&iface, true)
+                            } else {
+                                let gwo = if gw.is_empty() { None } else { Some(gw.as_str()) };
+                                c.set_static_ip(&iface, &cidr, gwo).and_then(|_| {
+                                    if dhs {
+                                        let (g, nt, rg) = parse_cidr(&cidr)?;
+                                        c.setup_dhcp_server(&iface, &g, &nt, &rg, "8.8.8.8,1.1.1.1")
+                                    } else {
+                                        Ok(())
+                                    }
+                                })
+                            };
+                            match res {
+                                Ok(_) => { let _ = tx.send(Msg::Log(format!("[OK] {iface} dikonfigurasi."))); }
+                                Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); }
+                            }
+                        });
+                    }
                 }
-                if pro_btn(ui, "c_apply_p", "Terapkan Port", !self.busy, self.sfx) {
-                    let (h, pt, tls, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.u.clone(), self.pw.clone());
-                    let (iface, dyn_ip, cidr, gw, dhs) = (self.iface.clone(), self.ip_mode == "Dinamis (DHCP)", self.static_cidr.clone(), self.static_gw.clone(), self.dhcp_srv);
-                    self.spawn(ctx, move |tx| {
-                        let mut c = match connect_api(&h, pt, tls, &u, &pw) {
-                            Ok(x) => x,
-                            Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); return; }
-                        };
-                        let res = if dyn_ip {
-                            c.set_dhcp_client(&iface, true)
-                        } else {
-                            let gwo = if gw.is_empty() { None } else { Some(gw.as_str()) };
-                            c.set_static_ip(&iface, &cidr, gwo).and_then(|_| {
-                                if dhs {
-                                    let (g, nt, rg) = parse_cidr(&cidr)?;
-                                    c.setup_dhcp_server(&iface, &g, &nt, &rg, "8.8.8.8,1.1.1.1")
-                                } else {
-                                    Ok(())
+                CustomTab::Hotspot => {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Port").color(pal.muted));
+                        dropdown(ui, "hs_port_dd", &mut self.hs_iface, &plist, 110.0, pal, xmas);
+                        ui.label(RichText::new("IP/CIDR").color(pal.muted));
+                        ui.add(egui::TextEdit::singleline(&mut self.hs_cidr).desired_width(120.0));
+                        ui.label(RichText::new("DNS").color(pal.muted));
+                        ui.add(egui::TextEdit::singleline(&mut self.hs_dns).desired_width(110.0));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("User").color(pal.muted));
+                        ui.add(egui::TextEdit::singleline(&mut self.hs_u).desired_width(90.0));
+                        ui.label(RichText::new("Pass").color(pal.muted));
+                        ui.add(egui::TextEdit::singleline(&mut self.hs_p).desired_width(90.0));
+                        if pro_btn(ui, "hs_go", "Setup Hotspot", !self.busy, pal) {
+                            let (h, pt, tls, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.u.clone(), self.pw.clone());
+                            let (hi, hc, hd, hu, hp) = (self.hs_iface.clone(), self.hs_cidr.clone(), self.hs_dns.clone(), self.hs_u.clone(), self.hs_p.clone());
+                            self.spawn(ctx, move |tx| {
+                                let mut c = match connect_api(&h, pt, tls, &u, &pw) {
+                                    Ok(x) => x,
+                                    Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); return; }
+                                };
+                                match parse_cidr(&hc).and_then(|(g, nt, rg)| c.setup_hotspot(&hi, &g, &nt, &rg, &hd, &hu, &hp)) {
+                                    Ok(_) => { let _ = tx.send(Msg::Log(format!("[OK] Hotspot aktif di {hi} ({hd})."))); }
+                                    Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); }
                                 }
-                            })
-                        };
-                        match res {
-                            Ok(_) => { let _ = tx.send(Msg::Log(format!("[OK] {iface} dikonfigurasi."))); }
-                            Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); }
+                            });
                         }
                     });
                 }
-            }
-            CustomTab::Hotspot => {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Port").color(MUTED));
-                    dropdown(ui, "hs_port_dd", &mut self.hs_iface, &plist, 110.0, self.sfx);
-                    ui.label(RichText::new("IP/CIDR").color(MUTED));
-                    ui.add(egui::TextEdit::singleline(&mut self.hs_cidr).desired_width(120.0));
-                    ui.label(RichText::new("DNS").color(MUTED));
-                    ui.add(egui::TextEdit::singleline(&mut self.hs_dns).desired_width(110.0));
-                });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("User").color(MUTED));
-                    ui.add(egui::TextEdit::singleline(&mut self.hs_u).desired_width(90.0));
-                    ui.label(RichText::new("Pass").color(MUTED));
-                    ui.add(egui::TextEdit::singleline(&mut self.hs_p).desired_width(90.0));
-                    if pro_btn(ui, "hs_go", "Setup Hotspot", !self.busy, self.sfx) {
-                        let (h, pt, tls, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.u.clone(), self.pw.clone());
-                        let (hi, hc, hd, hu, hp) = (self.hs_iface.clone(), self.hs_cidr.clone(), self.hs_dns.clone(), self.hs_u.clone(), self.hs_p.clone());
-                        self.spawn(ctx, move |tx| {
-                            let mut c = match connect_api(&h, pt, tls, &u, &pw) {
-                                Ok(x) => x,
-                                Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); return; }
-                            };
-                            match parse_cidr(&hc).and_then(|(g, nt, rg)| c.setup_hotspot(&hi, &g, &nt, &rg, &hd, &hu, &hp)) {
-                                Ok(_) => { let _ = tx.send(Msg::Log(format!("[OK] Hotspot aktif di {hi} ({hd})."))); }
-                                Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); }
-                            }
-                        });
-                    }
-                });
-            }
-            CustomTab::Pass => {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Target User").color(MUTED));
-                    ui.add(egui::TextEdit::singleline(&mut self.tu).desired_width(100.0));
-                    ui.label(RichText::new("Password Baru").color(MUTED));
-                    ui.add(egui::TextEdit::singleline(&mut self.np).password(true).desired_width(130.0));
-                    if pro_btn(ui, "pw_go", "Ubah Password", !self.busy, self.sfx) {
-                        let (h, pt, tls, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.u.clone(), self.pw.clone());
-                        let (tu, np) = (self.tu.clone(), self.np.clone());
-                        self.spawn(ctx, move |tx| {
-                            let mut c = match connect_api(&h, pt, tls, &u, &pw) {
-                                Ok(x) => x,
-                                Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); return; }
-                            };
-                            match c.reset_user_password(&tu, &np) {
-                                Ok(_) => { let _ = tx.send(Msg::Log(format!("[OK] Password '{tu}' diubah."))); }
-                                Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); }
-                            }
-                        });
-                    }
-                });
-            }
-            CustomTab::DnsNat => {
-                let dns_opts = vec![
-                    "8.8.8.8,1.1.1.1".into(),
-                    "1.1.1.1,9.9.9.9".into(),
-                    "8.8.8.8,8.8.4.4".into(),
-                ];
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("WAN").color(MUTED));
-                    dropdown(ui, "dns_wan_dd", &mut self.wan, &plist, 110.0, self.sfx);
-                    ui.label(RichText::new("DNS").color(MUTED));
-                    dropdown(ui, "dns_s_dd", &mut self.dns_s, &dns_opts, 150.0, self.sfx);
-                    if pro_btn(ui, "dns_go", "Set DNS & NAT", !self.busy, self.sfx) {
-                        let (h, pt, tls, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.u.clone(), self.pw.clone());
-                        let (wan, dns) = (self.wan.clone(), self.dns_s.clone());
-                        self.spawn(ctx, move |tx| {
-                            let mut c = match connect_api(&h, pt, tls, &u, &pw) {
-                                Ok(x) => x,
-                                Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); return; }
-                            };
-                            match c.setup_dns_nat(&wan, &dns) {
-                                Ok(_) => { let _ = tx.send(Msg::Log(format!("[OK] DNS & NAT aktif via {wan}."))); }
-                                Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); }
-                            }
-                        });
-                    }
-                });
-            }
-            CustomTab::Reset => {
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.keep_u, RichText::new("Keep Users").color(WHITE));
-                    ui.checkbox(&mut self.no_def, RichText::new("No Defaults").color(WHITE));
-                    if pro_btn(ui, "rst_go", "Reset Config", !self.busy, self.sfx) {
-                        let (h, pt, tls, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.u.clone(), self.pw.clone());
-                        let (ku, nd) = (self.keep_u, self.no_def);
-                        self.spawn(ctx, move |tx| {
-                            let mut c = match connect_api(&h, pt, tls, &u, &pw) {
-                                Ok(x) => x,
-                                Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); return; }
-                            };
-                            match c.reset_configuration(nd, ku, false, None) {
-                                Ok(_) => { let _ = tx.send(Msg::Log(format!("[OK] Reset dikirim ke {h}."))); }
-                                Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); }
-                            }
-                        });
-                    }
-                });
-            }
-            CustomTab::Profil => {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Profil").color(MUTED));
-                    ui.add(egui::TextEdit::singleline(&mut self.pr).desired_width(90.0));
-                    ui.label(RichText::new("Key").color(MUTED));
-                    ui.add(egui::TextEdit::singleline(&mut self.ek).password(true).desired_width(110.0));
-                    if pro_btn(ui, "prf_save", "Simpan", true, self.sfx) {
-                        let nc = LocalConfig {
-                            host: Some(self.h.clone()),
-                            port: Some(self.port_num()),
-                            user: Some(self.u.clone()),
-                            tls: Some(self.tls),
-                        };
-                        let ek = if self.ek.is_empty() { None } else { Some(self.ek.as_str()) };
-                        match save_local_config(&self.cp, &self.pr, &nc, ek) {
-                            Ok(_) => self.log(format!("[OK] Profil '{}' disimpan.", self.pr)),
-                            Err(e) => self.log(format!("[ERR] {e}")),
+                CustomTab::Pass => {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Target User").color(pal.muted));
+                        ui.add(egui::TextEdit::singleline(&mut self.tu).desired_width(100.0));
+                        ui.label(RichText::new("Password Baru").color(pal.muted));
+                        ui.add(egui::TextEdit::singleline(&mut self.np).password(true).desired_width(130.0));
+                        if pro_btn(ui, "pw_go", "Ubah Password", !self.busy, pal) {
+                            let (h, pt, tls, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.u.clone(), self.pw.clone());
+                            let (tu, np) = (self.tu.clone(), self.np.clone());
+                            self.spawn(ctx, move |tx| {
+                                let mut c = match connect_api(&h, pt, tls, &u, &pw) {
+                                    Ok(x) => x,
+                                    Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); return; }
+                                };
+                                match c.reset_user_password(&tu, &np) {
+                                    Ok(_) => { let _ = tx.send(Msg::Log(format!("[OK] Password '{tu}' diubah."))); }
+                                    Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); }
+                                }
+                            });
                         }
-                    }
-                    if pro_btn(ui, "prf_del", "Hapus", true, self.sfx) {
-                        match reset_local_config(&self.cp) {
-                            Ok(true) => self.log("[OK] Profil dihapus."),
-                            Ok(false) => self.log("Profil kosong."),
-                            Err(e) => self.log(format!("[ERR] {e}")),
+                    });
+                }
+                CustomTab::DnsNat => {
+                    let dns_opts = vec!["8.8.8.8,1.1.1.1".into(), "1.1.1.1,9.9.9.9".into(), "8.8.8.8,8.8.4.4".into()];
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("WAN").color(pal.muted));
+                        dropdown(ui, "dns_wan_dd", &mut self.wan, &plist, 110.0, pal, xmas);
+                        ui.label(RichText::new("DNS").color(pal.muted));
+                        dropdown(ui, "dns_s_dd", &mut self.dns_s, &dns_opts, 150.0, pal, xmas);
+                        if pro_btn(ui, "dns_go", "Set DNS & NAT", !self.busy, pal) {
+                            let (h, pt, tls, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.u.clone(), self.pw.clone());
+                            let (wan, dns) = (self.wan.clone(), self.dns_s.clone());
+                            self.spawn(ctx, move |tx| {
+                                let mut c = match connect_api(&h, pt, tls, &u, &pw) {
+                                    Ok(x) => x,
+                                    Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); return; }
+                                };
+                                match c.setup_dns_nat(&wan, &dns) {
+                                    Ok(_) => { let _ = tx.send(Msg::Log(format!("[OK] DNS & NAT aktif via {wan}."))); }
+                                    Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); }
+                                }
+                            });
                         }
-                    }
-                });
+                    });
+                }
+                CustomTab::Reset => {
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.keep_u, RichText::new("Keep Users").color(pal.white));
+                        ui.checkbox(&mut self.no_def, RichText::new("No Defaults").color(pal.white));
+                        if pro_btn(ui, "rst_go", "Reset Config", !self.busy, pal) {
+                            let (h, pt, tls, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.u.clone(), self.pw.clone());
+                            let (ku, nd) = (self.keep_u, self.no_def);
+                            self.spawn(ctx, move |tx| {
+                                let mut c = match connect_api(&h, pt, tls, &u, &pw) {
+                                    Ok(x) => x,
+                                    Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); return; }
+                                };
+                                match c.reset_configuration(nd, ku, false, None) {
+                                    Ok(_) => { let _ = tx.send(Msg::Log(format!("[OK] Reset dikirim ke {h}."))); }
+                                    Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); }
+                                }
+                            });
+                        }
+                        if pro_btn(ui, "rst_rb", "Reboot", !self.busy, pal) {
+                            let (h, pt, tls, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.u.clone(), self.pw.clone());
+                            self.spawn(ctx, move |tx| {
+                                match connect_api(&h, pt, tls, &u, &pw).and_then(|mut c| c.reboot_router()) {
+                                    Ok(_) => { let _ = tx.send(Msg::Log(format!("[OK] Reboot dikirim ke {h}."))); }
+                                    Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); }
+                                }
+                            });
+                        }
+                        if pro_btn(ui, "rst_sd", "Shutdown", !self.busy, pal) {
+                            let (h, pt, tls, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.u.clone(), self.pw.clone());
+                            self.spawn(ctx, move |tx| {
+                                match connect_api(&h, pt, tls, &u, &pw).and_then(|mut c| c.shutdown_router()) {
+                                    Ok(_) => { let _ = tx.send(Msg::Log(format!("[OK] Shutdown dikirim ke {h}."))); }
+                                    Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); }
+                                }
+                            });
+                        }
+                    });
+                }
+                CustomTab::Profil => {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Profil").color(pal.muted));
+                        ui.add(egui::TextEdit::singleline(&mut self.pr).desired_width(90.0));
+                        ui.label(RichText::new("Key").color(pal.muted));
+                        ui.add(egui::TextEdit::singleline(&mut self.ek).password(true).desired_width(110.0));
+                        if pro_btn(ui, "prf_save", "Simpan", true, pal) {
+                            let nc = LocalConfig {
+                                host: Some(self.h.clone()),
+                                port: Some(self.port_num()),
+                                user: Some(self.u.clone()),
+                                tls: Some(self.tls),
+                                theme: Some(self.theme.label().to_string()),
+                                sidebar_collapsed: Some(self.sb_collapsed),
+                            };
+                            let ek = if self.ek.is_empty() { None } else { Some(self.ek.as_str()) };
+                            match save_local_config(&self.cp, &self.pr, &nc, ek) {
+                                Ok(_) => self.log(format!("[OK] Profil '{}' disimpan.", self.pr)),
+                                Err(e) => self.log(format!("[ERR] {e}")),
+                            }
+                        }
+                        if pro_btn(ui, "prf_del", "Hapus", true, pal) {
+                            match reset_local_config(&self.cp) {
+                                Ok(true) => self.log("[OK] Profil dihapus."),
+                                Ok(false) => self.log("Profil kosong."),
+                                Err(e) => self.log(format!("[ERR] {e}")),
+                            }
+                        }
+                    });
+                }
             }
         });
     }
 
-    fn ui_scan(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        card().show(ui, |ui| {
+    fn ui_scan(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Palette) {
+        card(pal).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Scan All").size(15.0).strong().color(WHITE));
-                if pro_btn(ui, "sc_go", "Scan Jaringan Lokal", !self.busy, self.sfx) {
+                ui.label(RichText::new("Scan All").size(16.0).strong().color(pal.white));
+                if pro_btn(ui, "sc_go", "Scan Jaringan Lokal", !self.busy, pal) {
                     let (h, pt, tls, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.u.clone(), self.pw.clone());
                     self.spawn(ctx, move |tx| {
                         let _ = tx.send(Msg::Log("Scanning semua port & switch...".to_string()));
@@ -721,18 +1091,17 @@ impl App {
 
             if !self.devs.is_empty() {
                 ui.add_space(6.0);
-                egui::ScrollArea::vertical().max_height(105.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(130.0).show(ui, |ui| {
                     for (i, d) in self.devs.iter().enumerate() {
-                        if ui.selectable_label(self.sel_dev == i, RichText::new(d.label()).color(WHITE)).clicked() {
+                        if ui.selectable_label(self.sel_dev == i, RichText::new(d.label()).color(pal.white)).clicked() {
                             self.sel_dev = i;
-                            play_sfx(self.sfx, Sfx::Click);
                         }
                     }
                 });
 
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if pro_btn(ui, "sc_one", "Reset Salah Satu", !self.busy, self.sfx) {
+                    if pro_btn(ui, "sc_one", "Reset Salah Satu", !self.busy, pal) {
                         if let Some(d) = self.devs.get(self.sel_dev).cloned() {
                             let (pt, tls) = pick_port(&d, self.tls, self.port_num());
                             let (u, pw) = (self.u.clone(), self.pw.clone());
@@ -744,7 +1113,7 @@ impl App {
                             });
                         }
                     }
-                    if pro_btn(ui, "sc_all", "Reset All (2x Konfirmasi)", !self.busy && self.rst_step == 0, self.sfx) {
+                    if pro_btn(ui, "sc_all", "Reset All (2x Konfirmasi)", !self.busy && self.rst_step == 0, pal) {
                         self.rst_step = 1;
                         self.rst_txt.clear();
                     }
@@ -752,19 +1121,15 @@ impl App {
 
                 if self.rst_step == 1 {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("Konfirmasi [1/2]: Reset {} perangkat?", self.devs.len())).color(WHITE));
-                        if pro_btn(ui, "sc_c1", "Lanjut", true, self.sfx) {
-                            self.rst_step = 2;
-                        }
-                        if pro_btn(ui, "sc_b1", "Batal", true, self.sfx) {
-                            self.rst_step = 0;
-                        }
+                        ui.label(RichText::new(format!("Konfirmasi [1/2]: Reset {} perangkat?", self.devs.len())).color(pal.white));
+                        if pro_btn(ui, "sc_c1", "Lanjut", true, pal) { self.rst_step = 2; }
+                        if pro_btn(ui, "sc_b1", "Batal", true, pal) { self.rst_step = 0; }
                     });
                 } else if self.rst_step == 2 {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Konfirmasi [2/2]: Ketik RESET").color(WHITE));
+                        ui.label(RichText::new("Konfirmasi [2/2]: Ketik RESET").color(pal.white));
                         ui.add(egui::TextEdit::singleline(&mut self.rst_txt).desired_width(90.0));
-                        if pro_btn(ui, "sc_c2", "Eksekusi", self.rst_txt.trim() == "RESET", self.sfx) {
+                        if pro_btn(ui, "sc_c2", "Eksekusi", self.rst_txt.trim() == "RESET", pal) {
                             let ds = self.devs.clone();
                             let (pt, tls, u, pw) = (self.port_num(), self.tls, self.u.clone(), self.pw.clone());
                             let cp = self.cp.clone();
@@ -781,14 +1146,295 @@ impl App {
                                 let _ = tx.send(Msg::Log("[OK] Reset All selesai.".to_string()));
                             });
                         }
-                        if pro_btn(ui, "sc_b2", "Batal", true, self.sfx) {
-                            self.rst_step = 0;
-                        }
+                        if pro_btn(ui, "sc_b2", "Batal", true, pal) { self.rst_step = 0; }
                     });
                 }
             }
         });
     }
+
+    fn ui_speed(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Palette) {
+        card(pal).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Speed Test (Real)").size(16.0).strong().color(pal.white));
+                if pro_btn(ui, "sp_go", "Mulai Test", !self.busy, pal) {
+                    self.spd_res = None;
+                    self.spd_prog = 0.0;
+                    self.spawn(ctx, move |tx| {
+                        let _ = tx.send(Msg::Log("Menjalankan real speed test...".to_string()));
+                        let res = run_real_speedtest(|st, pg| {
+                            let _ = tx.send(Msg::SpeedStage(st.to_string(), pg));
+                        });
+                        match res {
+                            Ok(r) => {
+                                let _ = tx.send(Msg::Log(format!(
+                                    "[OK] Down {:.1} Mbps | Up {:.1} Mbps | Ping {:.1} ms",
+                                    r.down_mbps, r.up_mbps, r.ping_ms
+                                )));
+                                let _ = tx.send(Msg::SpeedDone(r));
+                            }
+                            Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); }
+                        }
+                    });
+                }
+            });
+
+            ui.add_space(6.0);
+            let smooth = ctx.animate_value_with_time(egui::Id::new("sp_pg"), self.spd_prog, 0.16);
+            ui.add(
+                egui::ProgressBar::new(smooth)
+                    .rounding(Rounding::same(RAD))
+                    .fill(pal.btn_h)
+                    .text(RichText::new(&self.spd_stage).color(pal.white)),
+            );
+
+            if let Some(r) = &self.spd_res {
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    metric_box(ui, "Download", &format!("{:.1} Mbps", r.down_mbps), pal);
+                    metric_box(ui, "Upload", &format!("{:.1} Mbps", r.up_mbps), pal);
+                    metric_box(ui, "Ping", &format!("{:.1} ms", r.ping_ms), pal);
+                    metric_box(ui, "Jitter", &format!("{:.1} ms", r.jitter_ms), pal);
+                });
+            }
+        });
+    }
+
+    fn ui_enhance(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Palette) {
+        let my_ip = local_v4().map(|x| x.to_string()).unwrap_or_else(|| "-".to_string());
+        card(pal).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new("Enchanted Internet").size(16.0).strong().color(pal.white));
+            ui.label(
+                RichText::new(format!("Hapus semua limit bandwidth, aktifkan FastTrack & DNS cache, serta prioritaskan OS ini ({my_ip})"))
+                    .size(12.0)
+                    .color(pal.muted),
+            );
+            ui.add_space(10.0);
+            if pro_btn(ui, "en_go", "Optimize & Prioritaskan Client Ini", !self.busy, pal) {
+                let (h, pt, tls, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.u.clone(), self.pw.clone());
+                let cip = local_v4().map(|x| x.to_string());
+                self.spawn(ctx, move |tx| {
+                    let mut c = match connect_api(&h, pt, tls, &u, &pw) {
+                        Ok(x) => x,
+                        Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); return; }
+                    };
+                    match c.enhance_internet(cip.as_deref()) {
+                        Ok(steps) => {
+                            for st in steps {
+                                let _ = tx.send(Msg::Log(format!(" - {st}")));
+                            }
+                            let _ = tx.send(Msg::Log("[OK] Enchanted Internet diterapkan.".to_string()));
+                        }
+                        Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); }
+                    }
+                });
+            }
+        });
+    }
+
+    fn ui_topology(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Palette) {
+        card(pal).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Topologi Interaktif").size(16.0).strong().color(pal.white));
+                if pro_btn(ui, "tp_ref", "Refresh", !self.busy, pal) {
+                    self.trigger_topo_refresh(ctx);
+                }
+                if pro_btn(ui, "tp_rst", "Reset Posisi", true, pal) {
+                    self.topo_pan = Vec2::ZERO;
+                    self.topo_zoom = 1.0;
+                    self.topo_offs.clear();
+                }
+                ui.label(RichText::new(format!("{:.0}%", self.topo_zoom * 100.0)).color(pal.muted).size(11.5));
+                ui.checkbox(&mut self.topo_auto, RichText::new("Auto (5s)").color(pal.white));
+            });
+
+            ui.add_space(6.0);
+            if let Some(t) = self.topo.clone() {
+                let avail_w = ui.available_width();
+                let (canvas, bg_resp) = ui.allocate_exact_size(Vec2::new(avail_w, 250.0), Sense::drag());
+                if bg_resp.dragged() {
+                    self.topo_pan += bg_resp.drag_delta();
+                }
+                if bg_resp.hovered() {
+                    let sc = ui.input(|i| i.raw_scroll_delta.y);
+                    if sc.abs() > 0.1 {
+                        self.topo_zoom = (self.topo_zoom + sc * 0.0015).clamp(0.55, 2.2);
+                    }
+                }
+                let z = self.topo_zoom;
+                let p = ui.painter_at(canvas);
+                p.rect_filled(canvas, Rounding::same(RAD), pal.bg);
+
+                let root_off = *self.topo_offs.get("root").unwrap_or(&Vec2::ZERO);
+                let root_pos = Pos2::new(canvas.left() + 18.0 * z, canvas.center().y - 26.0 * z) + self.topo_pan + root_off;
+                let root_rect = Rect::from_min_size(root_pos, Vec2::new(146.0 * z, 52.0 * z));
+                let r_resp = ui.interact(root_rect, egui::Id::new("tp_root"), Sense::drag());
+                if r_resp.dragged() {
+                    *self.topo_offs.entry("root".to_string()).or_default() += r_resp.drag_delta();
+                }
+                p.rect_filled(root_rect, Rounding::same(RAD), pal.btn_h);
+                draw_node_txt(&p, root_rect, &t.root_title, &t.root_ip, pal);
+
+                let n = t.branches.len().max(1);
+                let step_y = (canvas.height() / n as f32).max(58.0) * z;
+
+                for (i, br) in t.branches.iter().enumerate() {
+                    let bid = format!("br:{}", br.iface);
+                    let boff = *self.topo_offs.get(&bid).unwrap_or(&Vec2::ZERO);
+                    let by = canvas.top() + step_y * (i as f32 + 0.5);
+                    let bpos = Pos2::new(canvas.left() + 210.0 * z, by - 19.0 * z) + self.topo_pan + boff;
+                    let brect = Rect::from_min_size(bpos, Vec2::new(124.0 * z, 38.0 * z));
+
+                    let line_col = if br.disabled { Color32::from_rgb(120, 48, 48) } else { pal.btn_h };
+                    p.line_segment([Pos2::new(root_rect.right(), root_rect.center().y), Pos2::new(brect.left(), brect.center().y)], Stroke::new(1.6, line_col));
+
+                    let bresp = ui.interact(brect, egui::Id::new(&bid), Sense::click_and_drag());
+                    if bresp.dragged() {
+                        *self.topo_offs.entry(bid.clone()).or_default() += bresp.drag_delta();
+                    }
+                    if bresp.clicked() {
+                        self.topo_sel = Some(TopoSel::Branch(br.clone()));
+                        self.fetch_branch_traffic(ctx, br.iface.clone());
+                    }
+
+                    let bbg = if br.disabled { pal.elev } else { pal.btn };
+                    p.rect_filled(brect, Rounding::same(RAD), bbg);
+                    let bst = if br.disabled { "MATI" } else if br.up { "UP" } else { "DOWN" };
+                    draw_node_txt(&p, brect, &br.iface, bst, pal);
+
+                    let mut cx = brect.right() + 34.0 * z;
+                    for nd in &br.children {
+                        let noff = *self.topo_offs.get(&nd.id).unwrap_or(&Vec2::ZERO);
+                        let npos = Pos2::new(cx, brect.center().y - 22.0 * z) + noff;
+                        let nrect = Rect::from_min_size(npos, Vec2::new(152.0 * z, 44.0 * z));
+
+                        p.line_segment([Pos2::new(brect.right(), brect.center().y), Pos2::new(nrect.left(), nrect.center().y)], Stroke::new(1.4, pal.muted));
+
+                        let nresp = ui.interact(nrect, egui::Id::new(&nd.id), Sense::click_and_drag());
+                        if nresp.dragged() {
+                            *self.topo_offs.entry(nd.id.clone()).or_default() += nresp.drag_delta();
+                        }
+                        if nresp.clicked() {
+                            self.topo_sel = Some(TopoSel::Node(nd.clone()));
+                        }
+
+                        let nbg = if nd.is_client { pal.btn_h } else { pal.elev };
+                        p.rect_filled(nrect, Rounding::same(RAD), nbg);
+                        draw_node_txt(&p, nrect, &nd.title, &nd.ip, pal);
+                        cx += 168.0 * z;
+                    }
+                }
+
+                if let Some(sel) = self.topo_sel.clone() {
+                    ui.add_space(8.0);
+                    egui::Frame::none()
+                        .fill(pal.elev)
+                        .rounding(Rounding::same(RAD))
+                        .inner_margin(12.0)
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            match sel {
+                                TopoSel::Branch(br) => {
+                                    ui.horizontal(|ui| {
+                                        let st = if br.disabled { "DISABLED (MATI)" } else if br.up { "UP" } else { "DOWN" };
+                                        let traf = match &self.topo_traffic {
+                                            Some((ifn, rx, tx)) if ifn == &br.iface => {
+                                                format!("  |  Rx: {rx:.2} Mbps  Tx: {tx:.2} Mbps")
+                                            }
+                                            _ => String::new(),
+                                        };
+                                        ui.label(RichText::new(format!("Jalur: {}  |  Status: {}{}", br.iface, st, traf)).color(pal.white).strong());
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if !br.iface_id.is_empty() {
+                                                let lbl = if br.disabled { "Nyalakan Jalur" } else { "Matikan Jalur" };
+                                                if pro_btn(ui, "tp_btog", lbl, !self.busy, pal) {
+                                                    let (h, pt, tls, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.u.clone(), self.pw.clone());
+                                                    let (iid, nm, en) = (br.iface_id.clone(), br.iface.clone(), br.disabled);
+                                                    self.spawn(ctx, move |tx| {
+                                                        match connect_api(&h, pt, tls, &u, &pw).and_then(|mut c| c.set_interface_enabled(&iid, en)) {
+                                                            Ok(_) => {
+                                                                let act = if en { "dinyalakan" } else { "dimatikan" };
+                                                                let _ = tx.send(Msg::Log(format!("[OK] Jalur {nm} {act}.")));
+                                                                if let Ok(nt) = fetch_live_topology(&h, pt, tls, &u, &pw) {
+                                                                    let _ = tx.send(Msg::Topo(nt));
+                                                                }
+                                                            }
+                                                            Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); }
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                            if pro_btn(ui, "tp_trf", "Traffic", true, pal) {
+                                                self.fetch_branch_traffic(ctx, br.iface.clone());
+                                            }
+                                        });
+                                    });
+                                }
+                                TopoSel::Node(nd) => {
+                                    ui.horizontal(|ui| {
+                                        let hn = if nd.hostname.is_empty() { "-" } else { nd.hostname.as_str() };
+                                        let mc = if nd.mac.is_empty() { "-" } else { nd.mac.as_str() };
+                                        ui.label(
+                                            RichText::new(format!("{}  |  IP: {}  |  Host: {}  |  MAC: {}  |  Port: {}", nd.kind, nd.ip, hn, mc, nd.iface))
+                                                .color(pal.white)
+                                                .size(12.0),
+                                        );
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if !nd.ip.is_empty() {
+                                                if pro_btn(ui, "tp_blk", "Putus Jalur", !self.busy, pal) {
+                                                    let (h, pt, tls, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.u.clone(), self.pw.clone());
+                                                    let ip = nd.ip.clone();
+                                                    self.spawn(ctx, move |tx| {
+                                                        match connect_api(&h, pt, tls, &u, &pw).and_then(|mut c| c.set_client_blocked(&ip, true)) {
+                                                            Ok(_) => { let _ = tx.send(Msg::Log(format!("[OK] Jalur {ip} diputus (drop)."))); }
+                                                            Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); }
+                                                        }
+                                                    });
+                                                }
+                                                if pro_btn(ui, "tp_unb", "Sambung", !self.busy, pal) {
+                                                    let (h, pt, tls, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.u.clone(), self.pw.clone());
+                                                    let ip = nd.ip.clone();
+                                                    self.spawn(ctx, move |tx| {
+                                                        match connect_api(&h, pt, tls, &u, &pw).and_then(|mut c| c.set_client_blocked(&ip, false)) {
+                                                            Ok(_) => { let _ = tx.send(Msg::Log(format!("[OK] Jalur {ip} disambung kembali."))); }
+                                                            Err(e) => { let _ = tx.send(Msg::Log(format!("[ERR] {e}"))); }
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        });
+                                    });
+                                }
+                            }
+                        });
+                }
+            } else {
+                ui.label(RichText::new("Klik Refresh untuk memuat topologi interaktif (drag canvas/node, klik node untuk detail & matikan/nyalakan jalur).").color(pal.muted).size(12.0));
+            }
+        });
+    }
+}
+
+fn draw_node_txt(p: &egui::Painter, r: Rect, title: &str, sub: &str, pal: &Palette) {
+    let tg = p.layout_no_wrap(title.to_string(), egui::FontId::proportional(11.5), pal.white);
+    let sg = p.layout_no_wrap(sub.to_string(), egui::FontId::proportional(10.0), pal.muted);
+    p.galley(Pos2::new(r.left() + 8.0, r.top() + 6.0), tg, pal.white);
+    p.galley(Pos2::new(r.left() + 8.0, r.top() + 22.0), sg, pal.muted);
+}
+
+fn metric_box(ui: &mut egui::Ui, lbl: &str, val: &str, pal: &Palette) {
+    egui::Frame::none()
+        .fill(pal.elev)
+        .rounding(Rounding::same(RAD))
+        .inner_margin(12.0)
+        .show(ui, |ui| {
+            ui.set_min_width(120.0);
+            ui.label(RichText::new(lbl).color(pal.muted).size(11.5));
+            ui.label(RichText::new(val).color(pal.white).size(16.0).strong());
+        });
 }
 
 fn pick_port(d: &FoundDevice, tls: bool, pt: u16) -> (u16, bool) {

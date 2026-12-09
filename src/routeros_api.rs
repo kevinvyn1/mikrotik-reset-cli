@@ -171,6 +171,200 @@ impl RouterOsClient {
         Ok(out)
     }
 
+    pub fn list_neighbors_full(&mut self) -> Result<Vec<(String, String, String, String, String)>, String> {
+        let w = vec![
+            "/ip/neighbor/print".to_string(),
+            "=.proplist=address,identity,platform,board,interface-name".to_string(),
+        ];
+        let r = self.execute(&w)?;
+        chk_trap(&r)?;
+        let mut out = Vec::new();
+        for x in r {
+            if x.reply == "!re" {
+                let ip = x.attrs.get("address").cloned().unwrap_or_default();
+                let id = x.attrs.get("identity").cloned().unwrap_or_default();
+                let pf = x.attrs.get("platform").cloned().unwrap_or_default();
+                let bd = x.attrs.get("board").cloned().unwrap_or_default();
+                let iface = x.attrs.get("interface-name").cloned().unwrap_or_default();
+                if !ip.is_empty() || !id.is_empty() {
+                    out.push((ip, id, pf, bd, iface));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_system_info(&mut self) -> (String, String) {
+        let id = self
+            .collect_prop("/system/identity/print", "name")
+            .ok()
+            .and_then(|v| v.into_iter().next())
+            .unwrap_or_else(|| "MikroTik".to_string());
+        let bd = self
+            .collect_prop("/system/resource/print", "board-name")
+            .ok()
+            .and_then(|v| v.into_iter().next())
+            .unwrap_or_default();
+        (id, bd)
+    }
+
+    pub fn get_health_metrics(&mut self) -> Result<(u8, u8, String), String> {
+        let w = vec![
+            "/system/resource/print".to_string(),
+            "=.proplist=cpu-load,free-memory,total-memory,uptime".to_string(),
+        ];
+        let r = self.execute(&w)?;
+        chk_trap(&r)?;
+        for x in r {
+            if x.reply == "!re" {
+                let cpu = x
+                    .attrs
+                    .get("cpu-load")
+                    .and_then(|v| v.parse::<u8>().ok())
+                    .unwrap_or(0);
+                let free = x
+                    .attrs
+                    .get("free-memory")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let tot = x
+                    .attrs
+                    .get("total-memory")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(1)
+                    .max(1);
+                let used_pct = ((tot.saturating_sub(free) * 100) / tot) as u8;
+                let up = x.attrs.get("uptime").cloned().unwrap_or_else(|| "-".to_string());
+                return Ok((cpu, used_pct, up));
+            }
+        }
+        Err("Resource tidak tersedia".to_string())
+    }
+
+    pub fn reboot_router(&mut self) -> Result<(), String> {
+        match self.execute(&["/system/reboot".to_string()]) {
+            Ok(r) => chk_trap(&r),
+            Err(e) if e.contains("UnexpectedEof") || e.contains("connection") => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn shutdown_router(&mut self) -> Result<(), String> {
+        match self.execute(&["/system/shutdown".to_string()]) {
+            Ok(r) => chk_trap(&r),
+            Err(e) if e.contains("UnexpectedEof") || e.contains("connection") => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn list_arp_entries(&mut self) -> Result<Vec<(String, String)>, String> {
+        let w = vec![
+            "/ip/arp/print".to_string(),
+            "=.proplist=address,interface".to_string(),
+        ];
+        let r = self.execute(&w)?;
+        chk_trap(&r)?;
+        let mut out = Vec::new();
+        for x in r {
+            if x.reply == "!re" {
+                let ip = x.attrs.get("address").cloned().unwrap_or_default();
+                let iface = x.attrs.get("interface").cloned().unwrap_or_default();
+                if !ip.is_empty() && !ip.contains(':') {
+                    out.push((ip, iface));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn enhance_internet(&mut self, client_ip: Option<&str>) -> Result<Vec<String>, String> {
+        let mut log = Vec::new();
+
+        if let Ok(qs) = self.collect_prop("/queue/simple/print", ".id") {
+            let cnt = qs.len();
+            for id in qs {
+                let _ = self.execute(&["/queue/simple/remove".to_string(), format!("=.id={id}")]);
+            }
+            if cnt > 0 {
+                log.push(format!("Hapus {cnt} simple queue limit"));
+            }
+        }
+
+        if let Ok(qt) = self.collect_prop("/queue/tree/print", ".id") {
+            let cnt = qt.len();
+            for id in qt {
+                let _ = self.execute(&["/queue/tree/remove".to_string(), format!("=.id={id}")]);
+            }
+            if cnt > 0 {
+                log.push(format!("Hapus {cnt} queue tree limit"));
+            }
+        }
+
+        if let Ok(hp) = self.collect_prop("/ip/hotspot/user/profile/print", ".id") {
+            for id in hp {
+                let _ = self.execute(&[
+                    "/ip/hotspot/user/profile/set".to_string(),
+                    format!("=.id={id}"),
+                    "=rate-limit=".to_string(),
+                ]);
+            }
+            log.push("Hapus rate-limit profil Hotspot".to_string());
+        }
+
+        let _ = self.execute(&[
+            "/ip/dns/set".to_string(),
+            "=servers=1.1.1.1,8.8.8.8".to_string(),
+            "=allow-remote-requests=yes".to_string(),
+            "=cache-size=4096KiB".to_string(),
+        ]);
+        log.push("DNS dioptimasi (1.1.1.1, 8.8.8.8 + cache 4MB)".to_string());
+
+        let _ = ignore_dup_err(chk_trap(&self.execute(&[
+            "/ip/firewall/filter/add".to_string(),
+            "=chain=forward".to_string(),
+            "=action=fasttrack-connection".to_string(),
+            "=connection-state=established,related".to_string(),
+            "=place-before=0".to_string(),
+        ])?));
+        let _ = ignore_dup_err(chk_trap(&self.execute(&[
+            "/ip/firewall/filter/add".to_string(),
+            "=chain=forward".to_string(),
+            "=action=accept".to_string(),
+            "=connection-state=established,related".to_string(),
+            "=place-before=1".to_string(),
+        ])?));
+        log.push("FastTrack Connection diaktifkan".to_string());
+
+        if let Some(ip) = client_ip {
+            let _ = ignore_dup_err(chk_trap(&self.execute(&[
+                "/ip/firewall/mangle/add".to_string(),
+                "=chain=prerouting".to_string(),
+                format!("=src-address={ip}"),
+                "=action=mark-packet".to_string(),
+                "=new-packet-mark=vip-client".to_string(),
+                "=passthrough=yes".to_string(),
+            ])?));
+            let _ = ignore_dup_err(chk_trap(&self.execute(&[
+                "/ip/firewall/mangle/add".to_string(),
+                "=chain=postrouting".to_string(),
+                format!("=dst-address={ip}"),
+                "=action=mark-packet".to_string(),
+                "=new-packet-mark=vip-client".to_string(),
+                "=passthrough=yes".to_string(),
+            ])?));
+            let _ = ignore_dup_err(chk_trap(&self.execute(&[
+                "/queue/tree/add".to_string(),
+                "=name=vip-client-priority".to_string(),
+                "=parent=global".to_string(),
+                "=packet-mark=vip-client".to_string(),
+                "=priority=1".to_string(),
+            ])?));
+            log.push(format!("Client OS ({ip}) diprioritaskan (Priority 1)"));
+        }
+
+        Ok(log)
+    }
+
     pub fn list_ip_addresses(&mut self) -> Result<Vec<String>, String> {
         self.collect_prop("/ip/address/print", "address")
     }
@@ -205,6 +399,118 @@ impl RouterOsClient {
                 let rn = x.attrs.get("running").map(|v| v == "true").unwrap_or(false);
                 if !nm.is_empty() {
                     out.push((nm, tp, rn));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_interfaces_full(&mut self) -> Result<Vec<(String, String, String, bool, bool)>, String> {
+        let w = vec![
+            "/interface/print".to_string(),
+            "=.proplist=.id,name,type,running,disabled".to_string(),
+        ];
+        let r = self.execute(&w)?;
+        chk_trap(&r)?;
+        let mut out = Vec::new();
+        for x in r {
+            if x.reply == "!re" {
+                let id = x.attrs.get(".id").cloned().unwrap_or_default();
+                let nm = x.attrs.get("name").cloned().unwrap_or_default();
+                let tp = x.attrs.get("type").cloned().unwrap_or_default();
+                let rn = x.attrs.get("running").map(|v| v == "true").unwrap_or(false);
+                let dis = x.attrs.get("disabled").map(|v| v == "true").unwrap_or(false);
+                if !nm.is_empty() {
+                    out.push((id, nm, tp, rn, dis));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn set_interface_enabled(&mut self, iface_id: &str, enable: bool) -> Result<(), String> {
+        let cmd = if enable { "/interface/enable" } else { "/interface/disable" };
+        let w = vec![cmd.to_string(), format!("=.id={iface_id}")];
+        chk_trap(&self.execute(&w)?)
+    }
+
+    pub fn monitor_traffic(&mut self, iface: &str) -> Result<(f64, f64), String> {
+        let w = vec![
+            "/interface/monitor-traffic".to_string(),
+            format!("=interface={iface}"),
+            "=once=".to_string(),
+        ];
+        let r = self.execute(&w)?;
+        chk_trap(&r)?;
+        for x in r {
+            if x.reply == "!re" {
+                let rx = x
+                    .attrs
+                    .get("rx-bits-per-second")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .unwrap_or(0.0)
+                    / 1_000_000.0;
+                let tx = x
+                    .attrs
+                    .get("tx-bits-per-second")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .unwrap_or(0.0)
+                    / 1_000_000.0;
+                return Ok((rx, tx));
+            }
+        }
+        Ok((0.0, 0.0))
+    }
+
+    pub fn set_client_blocked(&mut self, ip: &str, block: bool) -> Result<(), String> {
+        let tag = format!("mc-block-{ip}");
+        if block {
+            let w = vec![
+                "/ip/firewall/filter/add".to_string(),
+                "=chain=forward".to_string(),
+                format!("=src-address={ip}"),
+                "=action=drop".to_string(),
+                format!("=comment={tag}"),
+                "=place-before=0".to_string(),
+            ];
+            ignore_dup_err(chk_trap(&self.execute(&w)?))
+        } else {
+            let pw = vec![
+                "/ip/firewall/filter/print".to_string(),
+                format!("?comment={tag}"),
+                "=.proplist=.id".to_string(),
+            ];
+            let r = self.execute(&pw)?;
+            chk_trap(&r)?;
+            for x in r {
+                if x.reply == "!re" {
+                    if let Some(id) = x.attrs.get(".id") {
+                        let _ = self.execute(&[
+                            "/ip/firewall/filter/remove".to_string(),
+                            format!("=.id={id}"),
+                        ]);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    pub fn list_dhcp_leases_full(&mut self) -> Result<Vec<(String, String, String)>, String> {
+        let w = vec![
+            "/ip/dhcp-server/lease/print".to_string(),
+            "=.proplist=address,mac-address,host-name".to_string(),
+        ];
+        let r = self.execute(&w)?;
+        chk_trap(&r)?;
+        let mut out = Vec::new();
+        for x in r {
+            if x.reply == "!re" {
+                let ip = x.attrs.get("address").cloned().unwrap_or_default();
+                let mac = x.attrs.get("mac-address").cloned().unwrap_or_default();
+                let hn = x.attrs.get("host-name").cloned().unwrap_or_default();
+                if !ip.is_empty() {
+                    out.push((ip, mac, hn));
                 }
             }
         }

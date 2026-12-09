@@ -275,6 +275,8 @@ fn run_custom_setup(
                         port: Some(pt),
                         user: Some(u),
                         tls: Some(tls),
+                        theme: None,
+                        sidebar_collapsed: None,
                     };
                     save_local_config(cp, pr, &nc, ek).map_err(|e| e.to_string())?;
                     println!("  {W}[OK]{R} {S}Profil '{pr}' disimpan.{R}");

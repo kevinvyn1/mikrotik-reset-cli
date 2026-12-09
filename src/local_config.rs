@@ -12,6 +12,8 @@ pub struct LocalConfig {
     pub port: Option<u16>,
     pub user: Option<String>,
     pub tls: Option<bool>,
+    pub theme: Option<String>,
+    pub sidebar_collapsed: Option<bool>,
 }
 
 pub fn default_config_path() -> PathBuf {
@@ -99,6 +101,8 @@ pub fn load_all_profiles(p: &Path, k: Option<&str>) -> io::Result<BTreeMap<Strin
                 "port" => cfg.port = vl.parse::<u16>().ok(),
                 "user" => cfg.user = Some(vl.to_string()),
                 "tls" => cfg.tls = Some(matches!(vl, "true" | "1" | "yes")),
+                "theme" => cfg.theme = Some(vl.to_string()),
+                "sidebar_collapsed" => cfg.sidebar_collapsed = Some(matches!(vl, "true" | "1" | "yes")),
                 _ => {}
             }
         }
@@ -139,6 +143,12 @@ pub fn save_local_config(
         if let Some(tls) = c.tls {
             o.push_str(&format!("tls={tls}\n"));
         }
+        if let Some(th) = &c.theme {
+            o.push_str(&format!("theme={th}\n"));
+        }
+        if let Some(sc) = c.sidebar_collapsed {
+            o.push_str(&format!("sidebar_collapsed={sc}\n"));
+        }
     }
 
     let d = match k {
@@ -175,12 +185,16 @@ mod tests {
             port: Some(8729),
             user: Some("admin".to_string()),
             tls: Some(true),
+            theme: Some("Christmas".to_string()),
+            sidebar_collapsed: Some(false),
         };
         let c2 = LocalConfig {
             host: Some("10.0.0.1".to_string()),
             port: Some(8728),
             user: Some("ops".to_string()),
             tls: Some(false),
+            theme: None,
+            sidebar_collapsed: None,
         };
 
         save_local_config(&p, "kantor", &c1, Some("secret-key")).unwrap();

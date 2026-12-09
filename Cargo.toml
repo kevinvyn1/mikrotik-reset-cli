@@ -1,6 +1,6 @@
 [package]
 name = "mikrotik-reset-cli"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 description = "Rust GUI & CLI tool for MikroTik RouterOS setup, password reset, and local network reset"
 license = "MIT"
@@ -12,3 +12,5 @@ path = "src/main.rs"
 [dependencies]
 native-tls = "0.2"
 eframe = "0.29"
+rsa = "0.9"
+rand = "0.8"

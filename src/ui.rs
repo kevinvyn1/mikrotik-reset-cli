@@ -144,7 +144,7 @@ pub fn run_interactive_ui(cp: &Path, pr: &str, ek: Option<&str>) -> Result<(), S
                     user: Some(u.clone()),
                     tls: Some(tls),
                 };
-                save_local_config(cp, pr, &nc, ek)?;
+                save_local_config(cp, pr, &nc, ek).map_err(|e| e.to_string())?;
                 println!("[OK] Profil '{pr}' disimpan ({h}:{pt}, user={u}).");
             }
             "5" => {

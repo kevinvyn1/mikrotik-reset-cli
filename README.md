@@ -40,7 +40,7 @@ cargo install --path .
 
 | Fitur | Keterangan |
 | --- | --- |
-| **Desktop GUI (`egui`)** | Klik `.exe` atau jalankan `mikrotik-reset` untuk membuka jendela GUI abu gelap & putih tanpa stroke. |
+| **Desktop GUI (`egui`)** | Klik `.exe` atau jalankan `mikrotik-reset` untuk jendela GUI minimalis abu gelap & putih dengan animasi halus, custom dropdown, pulse/toast VFX, dan efek suara taktil (`SFX On/Off`). |
 | **Forced Auto-Update** | Cek rilis GitHub terbaru otomatis; jika outdated, tampilkan UI update wajib, download delta chunk (`64 KB` yang berubah saja) via HTTP `Range`, dan restart otomatis. |
 | **Quick Setup** | Auto-setup cepat: deteksi port WAN/LAN, pasang DHCP Client, Bridge LAN + DHCP Server dinamis, DNS, NAT Masquerade, dan ping test internet. |
 | **Custom Setup** | Atur per-port IP (Statis / Dinamis + DHCP Server), Setup Hotspot, Password, DNS & NAT, Reset Config, dan Profil Lokal. |

@@ -1,5 +1,6 @@
 mod audit_log;
 mod discovery;
+mod fx;
 mod gui;
 mod local_config;
 mod md5;

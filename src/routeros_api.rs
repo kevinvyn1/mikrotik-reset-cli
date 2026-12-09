@@ -148,6 +148,29 @@ impl RouterOsClient {
         Ok(r.iter().any(|x| x.reply == "!re"))
     }
 
+    pub fn list_mikrotik_neighbors(&mut self) -> Result<Vec<String>, String> {
+        let w = vec![
+            "/ip/neighbor/print".to_string(),
+            "=.proplist=address,platform".to_string(),
+        ];
+        let r = self.execute(&w)?;
+        chk_trap(&r)?;
+        let mut out = Vec::new();
+        for x in r {
+            if x.reply == "!re" {
+                let pf = x.attrs.get("platform").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+                if pf.is_empty() || pf.contains("mikrotik") {
+                    if let Some(ip) = x.attrs.get("address") {
+                        if !ip.is_empty() && !ip.contains(':') {
+                            out.push(ip.clone());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn reset_user_password(&mut self, tu: &str, np: &str) -> Result<(), String> {
         let id = self.find_user_id(tu)?;
         let w = vec![

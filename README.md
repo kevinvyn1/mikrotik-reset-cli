@@ -57,6 +57,7 @@ mikrotik-reset
 | Fitur | Deskripsi |
 | --- | --- |
 | **Interactive Menu UI** | Jalankan `mikrotik-reset` tanpa argumen untuk mode menu cepat dengan nilai default. |
+| **Reset All (Auto-Discovery + 2x Confirm)** | Deteksi semua jaringan MikroTik lokal (MNDP UDP `5678` + `/ip/neighbor`) lalu reset semuanya dengan konfirmasi 2x (`[y/N]` + ketik `RESET`). |
 | **API & API-SSL (TLS)** | Mendukung port `8728` (plaintext) dan `8729` (`--tls --insecure` untuk sertifikat self-signed). |
 | **RouterOS v6 & v7** | Mendukung login modern (v6.43+/v7) dan legacy MD5 challenge (`< v6.43`). |
 | **Batch Multi-Router** | Eksekusi massal ke banyak router sekaligus lewat `--hosts-file`. |
@@ -78,8 +79,8 @@ mikrotik-reset reset-password --host 192.168.88.1 --user admin --new-password pa
 # 3. Reset Konfigurasi + Export .rsc + Tunggu Online
 mikrotik-reset reset-config --host 192.168.88.1 --user admin --export-rsc backup.rsc --wait-online 120 --yes
 
-# 4. Reset Semua via API-SSL + Audit Log
-mikrotik-reset reset-all --host 192.168.88.1 --tls --insecure --user admin --new-password passbaru --log-file audit.jsonl --yes
+# 4. Reset All (auto-scan semua MikroTik lokal terhubung, dengan konfirmasi 2x)
+mikrotik-reset reset-all --host 192.168.88.1 --user admin --new-password passbaru --log-file audit.jsonl
 
 # 5. Simpan Profil Lokal Terenkripsi
 mikrotik-reset save-local --profile kantor --host 192.168.88.1 --port 8729 --tls --user admin --encrypt-key mysecret

@@ -1,10 +1,12 @@
 mod audit_log;
+mod discovery;
 mod local_config;
 mod md5;
 mod routeros_api;
 mod ui;
 
 use audit_log::write_audit_log;
+use discovery::discover_local_mikrotiks;
 use local_config::{
     default_config_path, load_local_config, reset_local_config, save_local_config, LocalConfig,
 };
@@ -30,7 +32,7 @@ SUBCOMMANDS:
   ui               Buka menu UI interaktif (default jika tanpa argumen)
   reset-password   Reset password user MikroTik
   reset-config     Reset konfigurasi MikroTik (/system/reset-configuration)
-  reset-all        Reset password + config MikroTik + hapus config lokal
+  reset-all        Reset SEMUA jaringan MikroTik lokal terhubung (konfirmasi 2x) + hapus lokal
   save-local       Simpan profil lokal
   clear-local      Hapus profil lokal
 
@@ -232,6 +234,22 @@ fn ok_yn(q: &str, ay: bool) -> bool {
     matches!(s.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
+fn confirm_2x(dsc: &str, ay: bool) -> bool {
+    if ay {
+        return true;
+    }
+    if !ok_yn(&format!("PERINGATAN [1/2]: Reset SEMUA ({dsc}). Lanjut?"), false) {
+        return false;
+    }
+    print!("KONFIRMASI [2/2]: Ketik 'RESET' untuk eksekusi: ");
+    let _ = io::stdout().flush();
+    let mut s = String::new();
+    if io::stdin().read_line(&mut s).is_err() {
+        return false;
+    }
+    s.trim() == "RESET"
+}
+
 fn log_ev(a: &Args, h: &str, pt: u16, tls: bool, tu: Option<&str>, st: &str, dt: &str) {
     if let Some(lp) = &a.lf {
         if let Err(e) = write_audit_log(lp, h, pt, tls, &a.cmd, tu, a.dry, st, dt) {
@@ -276,14 +294,27 @@ fn run() -> Result<(), String> {
         }
         "reset-password" | "reset-config" | "reset-all" => {
             let lp = get_pw(&a)?;
-            let hs = get_hosts(&a, &dh)?;
+            let hs = if a.cmd == "reset-all" && a.hf.is_none() {
+                println!("Mencari semua jaringan MikroTik lokal yang terhubung...");
+                let f = discover_local_mikrotiks(&dh, pt, a.to, tls, a.ins, &u, &lp);
+                println!("Ditemukan {} perangkat: {}", f.len(), f.join(", "));
+                f
+            } else {
+                get_hosts(&a, &dh)?
+            };
             let np = a.np.clone().or_else(|| env::var("MIKROTIK_NEW_PASSWORD").ok());
 
             if matches!(a.cmd.as_str(), "reset-password" | "reset-all") && np.is_none() {
                 return Err("--new-password (atau env MIKROTIK_NEW_PASSWORD) wajib diisi".to_string());
             }
 
-            if matches!(a.cmd.as_str(), "reset-config" | "reset-all") && !a.dry {
+            if a.cmd == "reset-all" && !a.dry {
+                let dsc = format!("{} jaringan MikroTik lokal", hs.len());
+                if !confirm_2x(&dsc, a.yes) {
+                    println!("Dibatalkan.");
+                    return Ok(());
+                }
+            } else if a.cmd == "reset-config" && !a.dry {
                 let dsc = if hs.len() > 1 {
                     format!("{} router", hs.len())
                 } else {

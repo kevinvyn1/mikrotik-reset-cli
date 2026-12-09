@@ -1,3 +1,4 @@
+use crate::discovery::discover_local_mikrotiks;
 use crate::local_config::{load_local_config, reset_local_config, save_local_config, LocalConfig};
 use crate::routeros_api::{wait_until_online, RouterOsClient};
 use std::io::{self, Write};
@@ -51,7 +52,7 @@ pub fn run_interactive_ui(cp: &Path, pr: &str, ek: Option<&str>) -> Result<(), S
         println!("+---------------------------------------+");
         println!("| [1] Reset Password User               |");
         println!("| [2] Reset Konfigurasi Router          |");
-        println!("| [3] Reset Semua (Pass + Config)       |");
+        println!("| [3] Reset All (Semua MikroTik Lokal)  |");
         println!("| [4] Simpan Profil Lokal               |");
         println!("| [5] Hapus Profil Lokal                |");
         println!("| [0] Keluar                            |");
@@ -99,15 +100,35 @@ pub fn run_interactive_ui(cp: &Path, pr: &str, ek: Option<&str>) -> Result<(), S
                     println!("Password baru tidak boleh kosong.");
                     continue;
                 }
-                if !ask_yn(&format!("Yakin reset password & config {h}?"), false)? {
+                println!("Mencari semua MikroTik lokal yang terhubung...");
+                let hs = discover_local_mikrotiks(&h, pt, 10, tls, tls, &u, &pw);
+                println!("Ditemukan {} perangkat: {}", hs.len(), hs.join(", "));
+                if !ask_yn(
+                    &format!("KONFIRMASI [1/2]: Reset SEMUA ({}) jaringan MikroTik lokal?", hs.len()),
+                    false,
+                )? {
                     println!("Dibatalkan.");
                     continue;
                 }
-                let mut c = conn(&h, pt, tls, &u, &pw)?;
-                c.reset_user_password(&tu, &np)?;
-                c.reset_configuration(false, true, false, None)?;
+                let c2 = ask("KONFIRMASI [2/2]: Ketik 'RESET' untuk lanjut", None)?;
+                if c2 != "RESET" {
+                    println!("Dibatalkan (konfirmasi ke-2 tidak cocok).");
+                    continue;
+                }
+                for ip in &hs {
+                    match conn(ip, pt, tls, &u, &pw) {
+                        Ok(mut c) => {
+                            let _ = c.reset_user_password(&tu, &np);
+                            match c.reset_configuration(false, false, false, None) {
+                                Ok(_) => println!("[OK] {ip}: reset terkirim."),
+                                Err(e) => eprintln!("[ERROR] {ip}: {e}"),
+                            }
+                        }
+                        Err(e) => eprintln!("[ERROR] {ip}: {e}"),
+                    }
+                }
                 let _ = reset_local_config(cp);
-                println!("[OK] Password + config {h} di-reset & config lokal dihapus.");
+                println!("[OK] Reset All selesai & config lokal dihapus.");
             }
             "4" => {
                 let h = ask("Host/IP", Some(dh))?;

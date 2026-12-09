@@ -15,8 +15,22 @@ pub fn detect_default_gateway() -> Option<String> {
                 let cols: Vec<&str> = ln.split_whitespace().collect();
                 if cols.len() >= 4 && cols[0] == "0.0.0.0" && cols[1] == "0.0.0.0" {
                     let gw = cols[2].trim();
-                    if gw.contains('.') && gw != "0.0.0.0" {
+                    if gw.contains('.') && gw != "0.0.0.0" && gw != "On-link" {
                         return Some(gw.to_string());
+                    }
+                }
+            }
+        }
+        if let Ok(out) = Command::new("ipconfig").output() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            for ln in txt.lines() {
+                let lower = ln.to_ascii_lowercase();
+                if lower.contains("default gateway") || lower.contains("gateway") {
+                    if let Some((_, right)) = ln.split_once(':') {
+                        let gw = right.trim();
+                        if gw.contains('.') && !gw.contains(':') && gw != "0.0.0.0" {
+                            return Some(gw.to_string());
+                        }
                     }
                 }
             }

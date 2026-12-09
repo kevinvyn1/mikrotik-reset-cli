@@ -148,10 +148,10 @@ impl App {
             ctab: CustomTab::PortIp,
             theme: saved_theme,
             sb_collapsed: saved_sb,
-            h: cfg
-                .host
-                .or_else(detect_default_gateway)
-                .unwrap_or_else(|| "192.168.1.1".to_string()),
+            h: match cfg.host.as_deref() {
+                Some("192.168.88.1") | None => detect_default_gateway().unwrap_or_else(|| "192.168.1.1".to_string()),
+                Some(v) => v.to_string(),
+            },
             pt,
             tls,
             router_only: false,
@@ -615,6 +615,12 @@ impl eframe::App for App {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(RichText::new("Host").color(pal.muted).size(12.0));
                                         ui.add(egui::TextEdit::singleline(&mut self.h).desired_width(114.0));
+                                        if nav_pill(ui, "gw_det", false, "GW", &pal, xmas) {
+                                            if let Some(gw) = detect_default_gateway() {
+                                                self.h = gw.clone();
+                                                self.log(format!("[OK] Gateway terdeteksi: {gw}"));
+                                            }
+                                        }
                                         ui.label(RichText::new("Port").color(pal.muted).size(12.0));
                                         ui.add(egui::TextEdit::singleline(&mut self.pt).desired_width(48.0));
                                         if ui.checkbox(&mut self.tls, RichText::new("TLS").color(pal.white).size(12.0)).changed() {

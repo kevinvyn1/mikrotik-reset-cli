@@ -171,6 +171,26 @@ impl RouterOsClient {
         Ok(out)
     }
 
+    pub fn list_ip_addresses(&mut self) -> Result<Vec<String>, String> {
+        let w = vec![
+            "/ip/address/print".to_string(),
+            "=.proplist=address".to_string(),
+        ];
+        let r = self.execute(&w)?;
+        chk_trap(&r)?;
+        let mut out = Vec::new();
+        for x in r {
+            if x.reply == "!re" {
+                if let Some(a) = x.attrs.get("address") {
+                    if !a.is_empty() && !a.contains(':') {
+                        out.push(a.clone());
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn reset_user_password(&mut self, tu: &str, np: &str) -> Result<(), String> {
         let id = self.find_user_id(tu)?;
         let w = vec![

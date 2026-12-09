@@ -57,7 +57,8 @@ mikrotik-reset
 | Fitur | Deskripsi |
 | --- | --- |
 | **Interactive Menu UI** | Jalankan `mikrotik-reset` tanpa argumen untuk mode menu cepat dengan nilai default. |
-| **Reset All (Auto-Discovery + 2x Confirm)** | Deteksi semua jaringan MikroTik lokal (MNDP UDP `5678` + `/ip/neighbor`) lalu reset semuanya dengan konfirmasi 2x (`[y/N]` + ketik `RESET`). |
+| **Scan Semua MikroTik Lokal** | Cari semua MikroTik di jaringan lokal (MNDP + `/ip/neighbor` + scan port API subnet lokal), termasuk yang tidak muncul di Winbox (`scan`). |
+| **Reset All (Auto-Discovery + 2x Confirm)** | Deteksi semua jaringan MikroTik lokal (MNDP UDP `5678` + `/ip/neighbor` + scan subnet lokal) lalu reset semuanya dengan konfirmasi 2x (`[y/N]` + ketik `RESET`). |
 | **API & API-SSL (TLS)** | Mendukung port `8728` (plaintext) dan `8729` (`--tls --insecure` untuk sertifikat self-signed). |
 | **RouterOS v6 & v7** | Mendukung login modern (v6.43+/v7) dan legacy MD5 challenge (`< v6.43`). |
 | **Batch Multi-Router** | Eksekusi massal ke banyak router sekaligus lewat `--hosts-file`. |
@@ -72,6 +73,9 @@ mikrotik-reset
 ```bash
 # 1. Menu UI Interaktif
 mikrotik-reset
+
+# 2. Scan Semua MikroTik Lokal (termasuk yang tidak muncul di Winbox)
+mikrotik-reset scan --host 192.168.88.1 --user admin
 
 # 2. Reset Password User
 mikrotik-reset reset-password --host 192.168.88.1 --user admin --new-password passbaru

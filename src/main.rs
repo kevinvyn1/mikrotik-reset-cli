@@ -30,6 +30,7 @@ QUICK START:
 
 SUBCOMMANDS:
   ui               Buka menu UI interaktif (default jika tanpa argumen)
+  scan             Cari semua MikroTik di jaringan lokal (termasuk yang tidak muncul di Winbox)
   reset-password   Reset password user MikroTik
   reset-config     Reset konfigurasi MikroTik (/system/reset-configuration)
   reset-all        Reset SEMUA jaringan MikroTik lokal terhubung (konfirmasi 2x) + hapus lokal
@@ -270,6 +271,20 @@ fn run() -> Result<(), String> {
 
     match a.cmd.as_str() {
         "ui" => ui::run_interactive_ui(&a.cp, &a.pr, a.ek.as_deref()),
+        "scan" => {
+            let lp = get_pw(&a)?;
+            println!("Memindai semua jaringan MikroTik lokal (MNDP + neighbor + port API)...");
+            let hs = discover_local_mikrotiks(&dh, pt, a.to, tls, a.ins, &u, &lp);
+            if hs.is_empty() {
+                println!("Tidak ada MikroTik lokal yang terdeteksi.");
+            } else {
+                println!("Ditemukan {} MikroTik lokal:", hs.len());
+                for ip in &hs {
+                    println!(" - {ip}:{pt}");
+                }
+            }
+            Ok(())
+        }
         "save-local" => {
             let nc = LocalConfig {
                 host: Some(dh.clone()),

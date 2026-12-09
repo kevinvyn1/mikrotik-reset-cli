@@ -55,10 +55,11 @@ pub fn run_interactive_ui(cp: &Path, pr: &str, ek: Option<&str>) -> Result<(), S
         println!("| [3] Reset All (Semua MikroTik Lokal)  |");
         println!("| [4] Simpan Profil Lokal               |");
         println!("| [5] Hapus Profil Lokal                |");
+        println!("| [6] Scan Semua MikroTik Lokal         |");
         println!("| [0] Keluar                            |");
         println!("+---------------------------------------+");
 
-        let ch = ask("Pilih [0-5]", Some("1"))?;
+        let ch = ask("Pilih [0-6]", Some("1"))?;
         match ch.as_str() {
             "0" => {
                 println!("Keluar.");
@@ -152,6 +153,19 @@ pub fn run_interactive_ui(cp: &Path, pr: &str, ek: Option<&str>) -> Result<(), S
                     println!("[OK] Config lokal dihapus.");
                 } else {
                     println!("Config lokal tidak ditemukan.");
+                }
+            }
+            "6" => {
+                let (h, pt, tls, u, pw) = ask_conn(dh, du, dt, cfg.port)?;
+                println!("Memindai semua jaringan MikroTik lokal (termasuk yang tidak muncul di Winbox)...");
+                let hs = discover_local_mikrotiks(&h, pt, 10, tls, tls, &u, &pw);
+                if hs.is_empty() {
+                    println!("Tidak ada MikroTik lokal yang terdeteksi.");
+                } else {
+                    println!("Ditemukan {} MikroTik lokal:", hs.len());
+                    for ip in &hs {
+                        println!(" - {ip}:{pt}");
+                    }
                 }
             }
             _ => println!("Pilihan tidak valid."),

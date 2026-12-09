@@ -99,6 +99,7 @@ struct App {
     spd_prog: f32,
     spd_res: Option<SpeedResult>,
     topo: Option<TopoTree>,
+    topo_tried: bool,
     topo_auto: bool,
     topo_last: Instant,
     topo_pan: Vec2,
@@ -181,6 +182,7 @@ impl App {
             spd_prog: 0.0,
             spd_res: None,
             topo: None,
+            topo_tried: false,
             topo_auto: false,
             topo_last: Instant::now(),
             topo_pan: Vec2::ZERO,
@@ -306,6 +308,7 @@ impl App {
     }
 
     fn trigger_topo_refresh(&mut self, ctx: &egui::Context) {
+        self.topo_tried = true;
         let (h, pt, tls, u, pw) = (self.h.clone(), self.port_num(), self.tls, self.u.clone(), self.pw.clone());
         self.topo_last = Instant::now();
         self.spawn(ctx, move |tx| match fetch_live_topology(&h, pt, tls, &u, &pw) {
@@ -325,8 +328,9 @@ pub fn run_gui(cp: &Path, pr: &str, ek: Option<&str>) -> Result<(), String> {
         viewport: egui::ViewportBuilder::default()
             .with_decorations(false)
             .with_transparent(true)
-            .with_inner_size([960.0, 680.0])
-            .with_min_inner_size([760.0, 560.0]),
+            .with_resizable(true)
+            .with_inner_size([940.0, 660.0])
+            .with_min_inner_size([780.0, 560.0]),
         ..Default::default()
     };
     let cp = cp.to_path_buf();
@@ -473,6 +477,9 @@ impl eframe::App for App {
         if self.authed && self.health_at.elapsed().as_secs() >= 6 {
             self.fetch_health(ctx);
         }
+        if self.tab == Tab::Topology && !self.topo_tried && self.topo.is_none() && !self.busy {
+            self.trigger_topo_refresh(ctx);
+        }
         if self.tab == Tab::Topology && self.topo_auto && !self.busy && self.topo_last.elapsed().as_secs() >= 5 {
             self.trigger_topo_refresh(ctx);
         }
@@ -484,6 +491,7 @@ impl eframe::App for App {
             .frame(egui::Frame::none().fill(Color32::TRANSPARENT))
             .show(ctx, |ui| {
                 let win_rect = ui.max_rect();
+                handle_window_resize(ctx, win_rect);
                 ui.painter().rect_filled(win_rect, Rounding::same(WIN_RAD), pal.bg);
                 draw_liquid_bg(ctx, ui.painter(), win_rect, self.theme == Theme::LiquidGlass);
                 draw_snow(ctx, ui.painter(), win_rect, xmas_t);
@@ -495,24 +503,24 @@ impl eframe::App for App {
                     .show(ui, |ui| {
                         let drag_bar = ui.horizontal(|ui| {
                             ui.set_min_width(ui.available_width());
-                            ui.label(RichText::new("MIKROTIK CONTROL").size(12.0).strong().color(pal.muted));
                             if let Some((cpu, ram, up)) = &self.health {
-                                ui.add_space(12.0);
                                 ui.label(
-                                    RichText::new(format!("CPU {cpu}%  |  RAM {ram}%  |  Up {up}"))
-                                        .size(11.0)
+                                    RichText::new(format!("CPU {cpu}%  |  RAM {ram}%  |  Uptime {up}"))
+                                        .size(11.5)
                                         .color(pal.accent),
                                 );
+                            } else {
+                                ui.label(RichText::new("RouterOS Control").size(11.5).color(pal.muted));
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if win_ctrl_btn(ui, "wc_x", "x", &pal) {
+                                if win_ctrl_btn(ui, 2, &pal) {
                                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                 }
-                                if win_ctrl_btn(ui, "wc_m", "[]", &pal) {
+                                if win_ctrl_btn(ui, 1, &pal) {
                                     let mx = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
                                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!mx));
                                 }
-                                if win_ctrl_btn(ui, "wc_n", "-", &pal) {
+                                if win_ctrl_btn(ui, 0, &pal) {
                                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                                 }
                             });
@@ -535,62 +543,65 @@ impl eframe::App for App {
                         }
 
                         let sb_anim = ctx.animate_bool_with_time(egui::Id::new("sb_col"), self.sb_collapsed, 0.18);
-                        let sb_w = 204.0 - sb_anim * (204.0 - 64.0);
+                        let sb_w = 180.0 - sb_anim * (180.0 - 58.0);
 
                         ui.horizontal_top(|ui| {
                             egui::Frame::none()
                                 .fill(pal.card)
                                 .rounding(Rounding::same(RAD))
-                                .inner_margin(10.0)
+                                .inner_margin(8.0)
                                 .show(ui, |ui| {
-                                    ui.set_min_width(sb_w - 20.0);
-                                    ui.set_max_width(sb_w - 20.0);
+                                    ui.set_min_width(sb_w - 16.0);
+                                    ui.set_max_width(sb_w - 16.0);
                                     ui.set_min_height(ui.available_height());
-                                    let iw = ui.available_width();
+                                    let iw = sb_w - 16.0;
 
-                                    ui.horizontal(|ui| {
-                                        draw_logo(ui, 32.0, &pal, xmas);
-                                        if !self.sb_collapsed {
-                                            ui.vertical(|ui| {
-                                                ui.label(RichText::new("MIKROTIK").size(13.5).strong().color(pal.white));
-                                                ui.label(RichText::new(format!("v{}", current_version())).size(10.5).color(pal.muted));
-                                            });
+                                    ui.vertical(|ui| {
+                                        ui.set_width(iw);
+                                        ui.horizontal(|ui| {
+                                            draw_logo(ui, 30.0, &pal, xmas);
+                                            if !self.sb_collapsed {
+                                                ui.vertical(|ui| {
+                                                    ui.label(RichText::new("MIKROTIK").size(13.0).strong().color(pal.white));
+                                                    ui.label(RichText::new(format!("v{}", current_version())).size(10.0).color(pal.muted));
+                                                });
+                                            }
+                                        });
+
+                                        ui.add_space(6.0);
+                                        let cl = if self.sb_collapsed { ">" } else { "<" };
+                                        if side_item(ui, "sb_tog", false, cl, "Sidebar", self.sb_collapsed, iw, &pal, xmas) {
+                                            self.sb_collapsed = !self.sb_collapsed;
+                                            self.save_ui_prefs();
+                                        }
+
+                                        ui.add_space(6.0);
+                                        for (id, t, code, lbl) in [
+                                            ("sb_q", Tab::Quick, "QK", "Quick Setup"),
+                                            ("sb_c", Tab::Custom, "CS", "Custom Setup"),
+                                            ("sb_s", Tab::Scan, "SC", "Scan All"),
+                                            ("sb_sp", Tab::Speed, "SP", "Speed Test"),
+                                            ("sb_en", Tab::Enhance, "EN", "Enhance"),
+                                            ("sb_tp", Tab::Topology, "TP", "Topology"),
+                                        ] {
+                                            if side_item(ui, id, self.tab == t, code, lbl, self.sb_collapsed, iw, &pal, xmas) {
+                                                self.set_tab(t);
+                                            }
+                                        }
+
+                                        ui.add_space(10.0);
+                                        let th_lbl = self.theme.label();
+                                        if side_item(ui, "sb_th", self.theme != Theme::Default, "TH", th_lbl, self.sb_collapsed, iw, &pal, xmas) {
+                                            self.theme = self.theme.next();
+                                            self.save_ui_prefs();
+                                        }
+                                        if side_item(ui, "sb_lo", false, "LO", "Logout", self.sb_collapsed, iw, &pal, xmas) {
+                                            self.authed = false;
+                                        }
+                                        if side_item(ui, "sb_ex", false, "EX", "Exit", self.sb_collapsed, iw, &pal, xmas) {
+                                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                         }
                                     });
-
-                                    ui.add_space(8.0);
-                                    let cl = if self.sb_collapsed { ">" } else { "<" };
-                                    if side_item(ui, "sb_tog", false, cl, "Kecilkan", self.sb_collapsed, iw, &pal, xmas) {
-                                        self.sb_collapsed = !self.sb_collapsed;
-                                        self.save_ui_prefs();
-                                    }
-
-                                    ui.add_space(8.0);
-                                    for (id, t, code, lbl) in [
-                                        ("sb_q", Tab::Quick, "QK", "Quick Setup"),
-                                        ("sb_c", Tab::Custom, "CS", "Custom Setup"),
-                                        ("sb_s", Tab::Scan, "SC", "Scan All"),
-                                        ("sb_sp", Tab::Speed, "SP", "Speed Test"),
-                                        ("sb_en", Tab::Enhance, "EN", "Enhance"),
-                                        ("sb_tp", Tab::Topology, "TP", "Topology"),
-                                    ] {
-                                        if side_item(ui, id, self.tab == t, code, lbl, self.sb_collapsed, iw, &pal, xmas) {
-                                            self.set_tab(t);
-                                        }
-                                    }
-
-                                    ui.add_space(12.0);
-                                    let th_lbl = self.theme.label();
-                                    if side_item(ui, "sb_th", self.theme != Theme::Default, "TH", th_lbl, self.sb_collapsed, iw, &pal, xmas) {
-                                        self.theme = self.theme.next();
-                                        self.save_ui_prefs();
-                                    }
-                                    if side_item(ui, "sb_lo", false, "LO", "Logout", self.sb_collapsed, iw, &pal, xmas) {
-                                        self.authed = false;
-                                    }
-                                    if side_item(ui, "sb_ex", false, "EX", "Exit", self.sb_collapsed, iw, &pal, xmas) {
-                                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                                    }
                                 });
 
                             ui.add_space(10.0);
@@ -600,7 +611,7 @@ impl eframe::App for App {
 
                                 card(&pal).show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
                                         ui.label(RichText::new("Host").color(pal.muted).size(12.0));
                                         ui.add(egui::TextEdit::singleline(&mut self.h).desired_width(114.0));
                                         ui.label(RichText::new("Port").color(pal.muted).size(12.0));
@@ -637,7 +648,7 @@ impl eframe::App for App {
                                     ui.set_min_width(ui.available_width());
                                     ui.horizontal(|ui| {
                                         pulse_dot(ui, self.busy, &pal);
-                                        let st = if self.busy { "Memproses..." } else { "Aktivitas" };
+                                        let st = if self.busy { "Memproses..." } else { "Log Aktivitas" };
                                         ui.label(RichText::new(st).color(pal.white).size(12.5).strong());
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                             let age = self.toast_at.elapsed().as_secs_f32();
@@ -657,51 +668,92 @@ impl eframe::App for App {
     }
 }
 
-fn win_ctrl_btn(ui: &mut egui::Ui, id_s: &str, lbl: &str, pal: &Palette) -> bool {
+fn handle_window_resize(ctx: &egui::Context, r: Rect) {
+    let m = 7.0;
+    let pos = ctx.input(|i| i.pointer.hover_pos());
+    let down = ctx.input(|i| i.pointer.primary_pressed());
+    if let Some(p) = pos {
+        let left = (p.x - r.left()).abs() < m;
+        let right = (r.right() - p.x).abs() < m;
+        let top = (p.y - r.top()).abs() < m;
+        let bot = (r.bottom() - p.y).abs() < m;
+        let dir = match (left, right, top, bot) {
+            (true, false, true, false) => Some((egui::ResizeDirection::NorthWest, egui::CursorIcon::ResizeNwSe)),
+            (false, true, true, false) => Some((egui::ResizeDirection::NorthEast, egui::CursorIcon::ResizeNeSw)),
+            (true, false, false, true) => Some((egui::ResizeDirection::SouthWest, egui::CursorIcon::ResizeNeSw)),
+            (false, true, false, true) => Some((egui::ResizeDirection::SouthEast, egui::CursorIcon::ResizeNwSe)),
+            (true, false, false, false) => Some((egui::ResizeDirection::West, egui::CursorIcon::ResizeHorizontal)),
+            (false, true, false, false) => Some((egui::ResizeDirection::East, egui::CursorIcon::ResizeHorizontal)),
+            (false, false, true, false) => Some((egui::ResizeDirection::North, egui::CursorIcon::ResizeVertical)),
+            (false, false, false, true) => Some((egui::ResizeDirection::South, egui::CursorIcon::ResizeVertical)),
+            _ => None,
+        };
+        if let Some((d, cur)) = dir {
+            ctx.set_cursor_icon(cur);
+            if down {
+                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(d));
+            }
+        }
+    }
+}
+
+fn win_ctrl_btn(ui: &mut egui::Ui, kind: u8, pal: &Palette) -> bool {
     let (r, resp) = ui.allocate_exact_size(Vec2::new(26.0, 22.0), Sense::click());
     let bg = if resp.hovered() { pal.btn_h } else { pal.card };
     ui.painter().rect_filled(r, Rounding::same(6.0), bg);
-    let g = ui.painter().layout_no_wrap(lbl.to_string(), egui::FontId::monospace(11.0), pal.white);
-    ui.painter().galley(Pos2::new(r.center().x - g.size().x * 0.5, r.center().y - g.size().y * 0.5), g, pal.white);
-    let _ = id_s;
+    let c = r.center();
+    let st = Stroke::new(1.4, pal.white);
+    match kind {
+        0 => ui.painter().line_segment([Pos2::new(c.x - 4.5, c.y), Pos2::new(c.x + 4.5, c.y)], st),
+        1 => ui.painter().rect_stroke(Rect::from_center_size(c, Vec2::splat(8.0)), Rounding::same(1.5), st),
+        _ => {
+            ui.painter().line_segment([Pos2::new(c.x - 4.0, c.y - 4.0), Pos2::new(c.x + 4.0, c.y + 4.0)], st);
+            ui.painter().line_segment([Pos2::new(c.x + 4.0, c.y - 4.0), Pos2::new(c.x - 4.0, c.y + 4.0)], st);
+        }
+    }
     resp.clicked()
 }
 
 impl App {
     fn ui_auth(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Palette) {
         ui.vertical_centered(|ui| {
-            ui.add_space(90.0);
+            ui.add_space(68.0);
             card(pal).show(ui, |ui| {
-                ui.set_min_width(360.0);
-                let title = if self.auth_has_acc { "LOGIN" } else { "REGISTER (RSA-2048)" };
-                ui.label(RichText::new(title).size(19.0).strong().color(pal.white));
-                ui.label(
-                    RichText::new("Kredensial dienkripsi RSA lokal di perangkat ini")
-                        .size(11.5)
-                        .color(pal.muted),
-                );
+                ui.set_min_width(320.0);
+                ui.set_max_width(340.0);
+                let title = if self.auth_has_acc { "LOGIN" } else { "REGISTER" };
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new(title).size(19.0).strong().color(pal.white));
+                });
                 ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Username").color(pal.muted).size(12.5));
-                    ui.add(egui::TextEdit::singleline(&mut self.auth_u).desired_width(210.0));
-                });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Password").color(pal.muted).size(12.5));
-                    ui.add(egui::TextEdit::singleline(&mut self.auth_p).password(true).desired_width(210.0));
-                });
-                if !self.auth_has_acc {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Confirm ").color(pal.muted).size(12.5));
-                        ui.add(egui::TextEdit::singleline(&mut self.auth_p2).password(true).desired_width(210.0));
+                ui.allocate_ui(Vec2::new(260.0, 0.0), |ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Username").color(pal.muted).size(12.0));
+                        ui.add(egui::TextEdit::singleline(&mut self.auth_u).desired_width(260.0));
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Password").color(pal.muted).size(12.0));
+                        ui.add(egui::TextEdit::singleline(&mut self.auth_p).password(true).desired_width(260.0));
+                        if !self.auth_has_acc {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("Confirm Password").color(pal.muted).size(12.0));
+                            ui.add(egui::TextEdit::singleline(&mut self.auth_p2).password(true).desired_width(260.0));
+                        }
                     });
-                }
+                });
                 if !self.auth_err.is_empty() {
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                     ui.label(RichText::new(&self.auth_err).color(pal.accent).size(12.0));
                 }
-                ui.add_space(10.0);
-                let btn_lbl = if self.auth_has_acc { "Masuk" } else { "Daftar & Enkripsi RSA" };
-                if pro_btn(ui, "auth_go", btn_lbl, !self.busy, pal) {
+                ui.add_space(14.0);
+                let btn_lbl = if self.busy {
+                    "Memproses..."
+                } else if self.auth_has_acc {
+                    "Masuk"
+                } else {
+                    "Daftar"
+                };
+                let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+                if pro_btn(ui, "auth_go", btn_lbl, !self.busy, pal) || (!self.busy && enter) {
                     let (u, p, p2, has) = (self.auth_u.clone(), self.auth_p.clone(), self.auth_p2.clone(), self.auth_has_acc);
                     if !has && p != p2 {
                         self.auth_err = "Konfirmasi password tidak cocok.".to_string();
@@ -848,7 +900,7 @@ impl App {
     }
 
     fn ui_custom(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Palette, xmas: bool) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for (id, t, lbl) in [
                 ("ct_port", CustomTab::PortIp, "Port & IP"),
                 ("ct_hs", CustomTab::Hotspot, "Hotspot"),
@@ -1157,7 +1209,7 @@ impl App {
         card(pal).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Speed Test (Real)").size(16.0).strong().color(pal.white));
+                ui.label(RichText::new("Speed Test").size(16.0).strong().color(pal.white));
                 if pro_btn(ui, "sp_go", "Mulai Test", !self.busy, pal) {
                     self.spd_res = None;
                     self.spd_prog = 0.0;
@@ -1191,11 +1243,12 @@ impl App {
 
             if let Some(r) = &self.spd_res {
                 ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    metric_box(ui, "Download", &format!("{:.1} Mbps", r.down_mbps), pal);
-                    metric_box(ui, "Upload", &format!("{:.1} Mbps", r.up_mbps), pal);
-                    metric_box(ui, "Ping", &format!("{:.1} ms", r.ping_ms), pal);
-                    metric_box(ui, "Jitter", &format!("{:.1} ms", r.jitter_ms), pal);
+                let bw = ((ui.available_width() - 36.0) / 4.0).max(105.0);
+                ui.horizontal_wrapped(|ui| {
+                    metric_box(ui, "Download", &format!("{:.1} Mbps", r.down_mbps), bw, pal);
+                    metric_box(ui, "Upload", &format!("{:.1} Mbps", r.up_mbps), bw, pal);
+                    metric_box(ui, "Ping", &format!("{:.1} ms", r.ping_ms), bw, pal);
+                    metric_box(ui, "Jitter", &format!("{:.1} ms", r.jitter_ms), bw, pal);
                 });
             }
         });
@@ -1242,10 +1295,12 @@ impl App {
                 if pro_btn(ui, "tp_ref", "Refresh", !self.busy, pal) {
                     self.trigger_topo_refresh(ctx);
                 }
-                if pro_btn(ui, "tp_rst", "Reset Posisi", true, pal) {
+                if pro_btn(ui, "tp_rst", "Reset View", true, pal) {
                     self.topo_pan = Vec2::ZERO;
                     self.topo_zoom = 1.0;
                     self.topo_offs.clear();
+                    self.topo_sel = None;
+                    self.topo_traffic = None;
                 }
                 ui.label(RichText::new(format!("{:.0}%", self.topo_zoom * 100.0)).color(pal.muted).size(11.5));
                 ui.checkbox(&mut self.topo_auto, RichText::new("Auto (5s)").color(pal.white));
@@ -1254,79 +1309,103 @@ impl App {
             ui.add_space(6.0);
             if let Some(t) = self.topo.clone() {
                 let avail_w = ui.available_width();
-                let (canvas, bg_resp) = ui.allocate_exact_size(Vec2::new(avail_w, 250.0), Sense::drag());
+                let (canvas, bg_resp) = ui.allocate_exact_size(Vec2::new(avail_w, 290.0), Sense::drag());
                 if bg_resp.dragged() {
                     self.topo_pan += bg_resp.drag_delta();
                 }
                 if bg_resp.hovered() {
                     let sc = ui.input(|i| i.raw_scroll_delta.y);
                     if sc.abs() > 0.1 {
-                        self.topo_zoom = (self.topo_zoom + sc * 0.0015).clamp(0.55, 2.2);
+                        let old_z = self.topo_zoom;
+                        let new_z = (old_z * (1.0 + sc * 0.0018)).clamp(0.4, 2.5);
+                        if let Some(mp) = ui.input(|i| i.pointer.hover_pos()) {
+                            let origin = canvas.center() + self.topo_pan;
+                            let rel = (mp - origin) / old_z;
+                            self.topo_pan = mp - canvas.center() - rel * new_z;
+                        }
+                        self.topo_zoom = new_z;
                     }
                 }
                 let z = self.topo_zoom;
                 let p = ui.painter_at(canvas);
                 p.rect_filled(canvas, Rounding::same(RAD), pal.bg);
 
+                let origin = canvas.center() + self.topo_pan;
                 let root_off = *self.topo_offs.get("root").unwrap_or(&Vec2::ZERO);
-                let root_pos = Pos2::new(canvas.left() + 18.0 * z, canvas.center().y - 26.0 * z) + self.topo_pan + root_off;
-                let root_rect = Rect::from_min_size(root_pos, Vec2::new(146.0 * z, 52.0 * z));
-                let r_resp = ui.interact(root_rect, egui::Id::new("tp_root"), Sense::drag());
+                let root_center = origin + Vec2::new(0.0, -95.0 * z) + root_off;
+                let root_rect = Rect::from_center_size(root_center, Vec2::new(152.0 * z, 54.0 * z));
+                let r_resp = ui.interact(root_rect.intersect(canvas), egui::Id::new("tp_root"), Sense::drag());
                 if r_resp.dragged() {
                     *self.topo_offs.entry("root".to_string()).or_default() += r_resp.drag_delta();
                 }
-                p.rect_filled(root_rect, Rounding::same(RAD), pal.btn_h);
-                draw_node_txt(&p, root_rect, &t.root_title, &t.root_ip, pal);
 
-                let n = t.branches.len().max(1);
-                let step_y = (canvas.height() / n as f32).max(58.0) * z;
+                let nb = t.branches.len().max(1);
+                let br_span = ((nb as f32 - 1.0) * 165.0 * z).max(0.0);
 
                 for (i, br) in t.branches.iter().enumerate() {
                     let bid = format!("br:{}", br.iface);
                     let boff = *self.topo_offs.get(&bid).unwrap_or(&Vec2::ZERO);
-                    let by = canvas.top() + step_y * (i as f32 + 0.5);
-                    let bpos = Pos2::new(canvas.left() + 210.0 * z, by - 19.0 * z) + self.topo_pan + boff;
-                    let brect = Rect::from_min_size(bpos, Vec2::new(124.0 * z, 38.0 * z));
+                    let bx = -br_span * 0.5 + i as f32 * 165.0 * z;
+                    let bcenter = origin + Vec2::new(bx, 0.0) + boff;
+                    let brect = Rect::from_center_size(bcenter, Vec2::new(122.0 * z, 44.0 * z));
 
-                    let line_col = if br.disabled { Color32::from_rgb(120, 48, 48) } else { pal.btn_h };
-                    p.line_segment([Pos2::new(root_rect.right(), root_rect.center().y), Pos2::new(brect.left(), brect.center().y)], Stroke::new(1.6, line_col));
+                    let line_col = if br.disabled { Color32::from_rgb(135, 52, 52) } else { pal.btn_h };
+                    p.line_segment(
+                        [Pos2::new(root_rect.center().x, root_rect.bottom()), Pos2::new(brect.center().x, brect.top())],
+                        Stroke::new(1.6, line_col),
+                    );
 
-                    let bresp = ui.interact(brect, egui::Id::new(&bid), Sense::click_and_drag());
-                    if bresp.dragged() {
-                        *self.topo_offs.entry(bid.clone()).or_default() += bresp.drag_delta();
+                    let nc = br.children.len().max(1);
+                    let c_span = ((nc as f32 - 1.0) * 136.0 * z).max(0.0);
+                    for (j, nd) in br.children.iter().enumerate() {
+                        let noff = *self.topo_offs.get(&nd.id).unwrap_or(&Vec2::ZERO);
+                        let nx = -c_span * 0.5 + j as f32 * 136.0 * z;
+                        let ncenter = bcenter + Vec2::new(nx, 92.0 * z) + noff;
+                        let nrect = Rect::from_center_size(ncenter, Vec2::new(124.0 * z, 48.0 * z));
+
+                        p.line_segment(
+                            [Pos2::new(brect.center().x, brect.bottom()), Pos2::new(nrect.center().x, nrect.top())],
+                            Stroke::new(1.4, pal.muted),
+                        );
+
+                        if canvas.intersects(nrect) {
+                            let nresp = ui.interact(nrect.intersect(canvas), egui::Id::new(&nd.id), Sense::click_and_drag());
+                            if nresp.dragged() {
+                                *self.topo_offs.entry(nd.id.clone()).or_default() += nresp.drag_delta();
+                            }
+                            if nresp.clicked() {
+                                self.topo_sel = Some(TopoSel::Node(nd.clone()));
+                            }
+                        }
+
+                        let nbg = if nd.is_client { pal.btn_h } else { pal.elev };
+                        p.rect_filled(nrect, Rounding::same(RAD), nbg);
+                        let ik = if nd.is_client { 2 } else if nd.is_mobile { 3 } else { 1 };
+                        draw_topo_icon(&p, nrect, ik, pal);
+                        draw_node_txt(&p, nrect, &nd.title, &nd.ip, pal, 28.0);
                     }
-                    if bresp.clicked() {
-                        self.topo_sel = Some(TopoSel::Branch(br.clone()));
-                        self.fetch_branch_traffic(ctx, br.iface.clone());
+
+                    if canvas.intersects(brect) {
+                        let bresp = ui.interact(brect.intersect(canvas), egui::Id::new(&bid), Sense::click_and_drag());
+                        if bresp.dragged() {
+                            *self.topo_offs.entry(bid.clone()).or_default() += bresp.drag_delta();
+                        }
+                        if bresp.clicked() {
+                            self.topo_sel = Some(TopoSel::Branch(br.clone()));
+                            self.fetch_branch_traffic(ctx, br.iface.clone());
+                        }
                     }
 
                     let bbg = if br.disabled { pal.elev } else { pal.btn };
                     p.rect_filled(brect, Rounding::same(RAD), bbg);
                     let bst = if br.disabled { "MATI" } else if br.up { "UP" } else { "DOWN" };
-                    draw_node_txt(&p, brect, &br.iface, bst, pal);
-
-                    let mut cx = brect.right() + 34.0 * z;
-                    for nd in &br.children {
-                        let noff = *self.topo_offs.get(&nd.id).unwrap_or(&Vec2::ZERO);
-                        let npos = Pos2::new(cx, brect.center().y - 22.0 * z) + noff;
-                        let nrect = Rect::from_min_size(npos, Vec2::new(152.0 * z, 44.0 * z));
-
-                        p.line_segment([Pos2::new(brect.right(), brect.center().y), Pos2::new(nrect.left(), nrect.center().y)], Stroke::new(1.4, pal.muted));
-
-                        let nresp = ui.interact(nrect, egui::Id::new(&nd.id), Sense::click_and_drag());
-                        if nresp.dragged() {
-                            *self.topo_offs.entry(nd.id.clone()).or_default() += nresp.drag_delta();
-                        }
-                        if nresp.clicked() {
-                            self.topo_sel = Some(TopoSel::Node(nd.clone()));
-                        }
-
-                        let nbg = if nd.is_client { pal.btn_h } else { pal.elev };
-                        p.rect_filled(nrect, Rounding::same(RAD), nbg);
-                        draw_node_txt(&p, nrect, &nd.title, &nd.ip, pal);
-                        cx += 168.0 * z;
-                    }
+                    draw_topo_icon(&p, brect, 1, pal);
+                    draw_node_txt(&p, brect, &br.iface, bst, pal, 28.0);
                 }
+
+                p.rect_filled(root_rect, Rounding::same(RAD), pal.btn_a);
+                draw_topo_icon(&p, root_rect, 0, pal);
+                draw_node_txt(&p, root_rect, &t.root_title, &t.root_ip, pal, 30.0);
 
                 if let Some(sel) = self.topo_sel.clone() {
                     ui.add_space(8.0);
@@ -1418,22 +1497,52 @@ impl App {
     }
 }
 
-fn draw_node_txt(p: &egui::Painter, r: Rect, title: &str, sub: &str, pal: &Palette) {
-    let tg = p.layout_no_wrap(title.to_string(), egui::FontId::proportional(11.5), pal.white);
-    let sg = p.layout_no_wrap(sub.to_string(), egui::FontId::proportional(10.0), pal.muted);
-    p.galley(Pos2::new(r.left() + 8.0, r.top() + 6.0), tg, pal.white);
-    p.galley(Pos2::new(r.left() + 8.0, r.top() + 22.0), sg, pal.muted);
+fn draw_topo_icon(p: &egui::Painter, r: Rect, kind: u8, pal: &Palette) {
+    let cx = r.left() + 14.0;
+    let cy = r.center().y;
+    match kind {
+        0 => {
+            let box_r = Rect::from_center_size(Pos2::new(cx, cy + 2.0), Vec2::new(14.0, 9.0));
+            p.rect_filled(box_r, Rounding::same(2.0), pal.white);
+            p.line_segment([Pos2::new(cx - 4.0, cy - 2.0), Pos2::new(cx - 4.0, cy - 8.0)], Stroke::new(1.5, pal.white));
+            p.line_segment([Pos2::new(cx + 4.0, cy - 2.0), Pos2::new(cx + 4.0, cy - 8.0)], Stroke::new(1.5, pal.white));
+        }
+        1 => {
+            let box_r = Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(14.0, 8.0));
+            p.rect_filled(box_r, Rounding::same(2.0), pal.white);
+            for dx in [-4.0, 0.0, 4.0] {
+                p.circle_filled(Pos2::new(cx + dx, cy), 1.2, pal.card);
+            }
+        }
+        2 => {
+            let scr = Rect::from_center_size(Pos2::new(cx, cy - 2.0), Vec2::new(13.0, 9.0));
+            p.rect_filled(scr, Rounding::same(2.0), pal.white);
+            p.line_segment([Pos2::new(cx - 4.0, cy + 5.0), Pos2::new(cx + 4.0, cy + 5.0)], Stroke::new(1.6, pal.white));
+        }
+        _ => {
+            let ph = Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(8.0, 14.0));
+            p.rect_filled(ph, Rounding::same(2.0), pal.white);
+            p.circle_filled(Pos2::new(cx, cy + 4.5), 1.0, pal.card);
+        }
+    }
 }
 
-fn metric_box(ui: &mut egui::Ui, lbl: &str, val: &str, pal: &Palette) {
+fn draw_node_txt(p: &egui::Painter, r: Rect, title: &str, sub: &str, pal: &Palette, x_off: f32) {
+    let tg = p.layout_no_wrap(title.to_string(), egui::FontId::proportional(11.5), pal.white);
+    let sg = p.layout_no_wrap(sub.to_string(), egui::FontId::proportional(10.0), pal.muted);
+    p.galley(Pos2::new(r.left() + x_off, r.top() + 7.0), tg, pal.white);
+    p.galley(Pos2::new(r.left() + x_off, r.top() + 23.0), sg, pal.muted);
+}
+
+fn metric_box(ui: &mut egui::Ui, lbl: &str, val: &str, w: f32, pal: &Palette) {
     egui::Frame::none()
         .fill(pal.elev)
         .rounding(Rounding::same(RAD))
         .inner_margin(12.0)
         .show(ui, |ui| {
-            ui.set_min_width(120.0);
+            ui.set_min_width(w);
             ui.label(RichText::new(lbl).color(pal.muted).size(11.5));
-            ui.label(RichText::new(val).color(pal.white).size(16.0).strong());
+            ui.label(RichText::new(val).color(pal.white).size(15.5).strong());
         });
 }
 

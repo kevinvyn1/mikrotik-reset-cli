@@ -517,6 +517,34 @@ impl RouterOsClient {
         Ok(out)
     }
 
+    pub fn list_wireless_clients(&mut self) -> Vec<(String, String, String)> {
+        let mut out = Vec::new();
+        for cmd in [
+            "/interface/wireless/registration-table/print",
+            "/interface/wifi/registration-table/print",
+        ] {
+            let w = vec![
+                cmd.to_string(),
+                "=.proplist=interface,mac-address,signal-strength".to_string(),
+            ];
+            if let Ok(r) = self.execute(&w) {
+                if chk_trap(&r).is_ok() {
+                    for x in r {
+                        if x.reply == "!re" {
+                            let iface = x.attrs.get("interface").cloned().unwrap_or_default();
+                            let mac = x.attrs.get("mac-address").cloned().unwrap_or_default();
+                            let sig = x.attrs.get("signal-strength").cloned().unwrap_or_default();
+                            if !mac.is_empty() {
+                                out.push((iface, mac, sig));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn set_dhcp_client(&mut self, iface: &str, gw: bool) -> Result<(), String> {
         let w = vec![
             "/ip/dhcp-client/add".to_string(),

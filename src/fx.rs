@@ -54,12 +54,12 @@ pub const PAL_DEFAULT: Palette = Palette {
 };
 
 pub const PAL_CHRISTMAS: Palette = Palette {
-    bg: Color32::from_rgb(154, 24, 34),
-    card: Color32::from_rgb(180, 38, 48),
-    elev: Color32::from_rgb(198, 56, 66),
-    btn: Color32::from_rgb(212, 70, 80),
-    btn_h: Color32::from_rgb(226, 90, 98),
-    btn_a: Color32::from_rgb(248, 250, 252),
+    bg: Color32::from_rgb(138, 20, 30),
+    card: Color32::from_rgb(164, 32, 42),
+    elev: Color32::from_rgb(184, 46, 56),
+    btn: Color32::from_rgb(196, 54, 64),
+    btn_h: Color32::from_rgb(214, 68, 78),
+    btn_a: Color32::from_rgb(232, 46, 62),
     white: Color32::from_rgb(255, 255, 255),
     muted: Color32::from_rgb(250, 210, 214),
     accent: Color32::from_rgb(253, 224, 71),
@@ -122,12 +122,8 @@ impl Palette {
         }
     }
 
-    pub fn active_txt(&self, xmas: bool) -> Color32 {
-        if xmas {
-            Color32::from_rgb(154, 24, 34)
-        } else {
-            self.white
-        }
+    pub fn active_txt(&self, _xmas: bool) -> Color32 {
+        self.white
     }
 }
 

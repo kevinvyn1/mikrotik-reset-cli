@@ -214,6 +214,7 @@ fn build_from_router(c: &mut RouterOsClient, host: &str) -> Result<TopoTree, Str
             } else {
                 ip.clone()
             };
+            let is_blk = blocked_ips.contains(&ip);
             br.children.push(TopoNode {
                 id: format!("arp:{key}:{ip}"),
                 title: ttl,
@@ -230,7 +231,7 @@ fn build_from_router(c: &mut RouterOsClient, host: &str) -> Result<TopoTree, Str
                 iface: key,
                 is_client: is_c,
                 is_mobile: mob,
-                blocked: blocked_ips.contains(&ip),
+                blocked: is_blk,
             });
         }
     }

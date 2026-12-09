@@ -265,7 +265,7 @@ fn run() -> Result<(), String> {
 
     let tls = a.tls || cfg.tls.unwrap_or(false);
     let dh = a.h.clone().or(cfg.host).unwrap_or_else(|| "192.168.88.1".to_string());
-    let pt = a.pt.or(cfg.pt_or()).unwrap_or(if tls { 8729 } else { 8728 });
+    let pt = a.pt.or(cfg.port).unwrap_or(if tls { 8729 } else { 8728 });
     let u = a.u.clone().or(cfg.user).unwrap_or_else(|| "admin".to_string());
 
     match a.cmd.as_str() {
@@ -353,16 +353,6 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         x => Err(format!("Subcommand tidak dikenal: {x}. Gunakan --help untuk bantuan.")),
-    }
-}
-
-trait CfgExt {
-    fn pt_or(&self) -> Option<u16>;
-}
-
-impl CfgExt for LocalConfig {
-    fn pt_or(&self) -> Option<u16> {
-        self.port
     }
 }
 

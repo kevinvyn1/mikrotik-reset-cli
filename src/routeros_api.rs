@@ -190,6 +190,202 @@ impl RouterOsClient {
         Ok(out)
     }
 
+    pub fn list_interfaces(&mut self) -> Result<Vec<(String, String, bool)>, String> {
+        let w = vec![
+            "/interface/print".to_string(),
+            "=.proplist=name,type,running".to_string(),
+        ];
+        let r = self.execute(&w)?;
+        chk_trap(&r)?;
+        let mut out = Vec::new();
+        for x in r {
+            if x.reply == "!re" {
+                let nm = x.attrs.get("name").cloned().unwrap_or_default();
+                let tp = x.attrs.get("type").cloned().unwrap_or_default();
+                let rn = x.attrs.get("running").map(|v| v == "true").unwrap_or(false);
+                if !nm.is_empty() {
+                    out.push((nm, tp, rn));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn set_dhcp_client(&mut self, iface: &str, gw: bool) -> Result<(), String> {
+        let w = vec![
+            "/ip/dhcp-client/add".to_string(),
+            format!("=interface={iface}"),
+            format!("=add-default-route={}", yn(gw)),
+            "=use-peer-dns=yes".to_string(),
+            "=disabled=no".to_string(),
+        ];
+        let r = self.execute(&w)?;
+        ignore_dup_err(chk_trap(&r))
+    }
+
+    pub fn set_static_ip(&mut self, iface: &str, cidr: &str, gw: Option<&str>) -> Result<(), String> {
+        let w = vec![
+            "/ip/address/add".to_string(),
+            format!("=address={cidr}"),
+            format!("=interface={iface}"),
+        ];
+        let r = self.execute(&w)?;
+        ignore_dup_err(chk_trap(&r))?;
+        if let Some(g) = gw {
+            if !g.is_empty() {
+                let rw = vec![
+                    "/ip/route/add".to_string(),
+                    "=dst-address=0.0.0.0/0".to_string(),
+                    format!("=gateway={g}"),
+                ];
+                let rr = self.execute(&rw)?;
+                ignore_dup_err(chk_trap(&rr))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn setup_bridge_lan(&mut self, bname: &str, ports: &[String]) -> Result<(), String> {
+        let bw = vec!["/interface/bridge/add".to_string(), format!("=name={bname}")];
+        let br = self.execute(&bw)?;
+        ignore_dup_err(chk_trap(&br))?;
+        for p in ports {
+            let pw = vec![
+                "/interface/bridge/port/add".to_string(),
+                format!("=bridge={bname}"),
+                format!("=interface={p}"),
+            ];
+            let pr = self.execute(&pw)?;
+            ignore_dup_err(chk_trap(&pr))?;
+        }
+        Ok(())
+    }
+
+    pub fn setup_dhcp_server(
+        &mut self,
+        iface: &str,
+        gw: &str,
+        net: &str,
+        range: &str,
+        dns: &str,
+    ) -> Result<(), String> {
+        let pname = format!("pool-{iface}");
+        let pw = vec![
+            "/ip/pool/add".to_string(),
+            format!("=name={pname}"),
+            format!("=ranges={range}"),
+        ];
+        ignore_dup_err(chk_trap(&self.execute(&pw)?))?;
+
+        let nw = vec![
+            "/ip/dhcp-server/network/add".to_string(),
+            format!("=address={net}"),
+            format!("=gateway={gw}"),
+            format!("=dns-server={dns}"),
+        ];
+        ignore_dup_err(chk_trap(&self.execute(&nw)?))?;
+
+        let sw = vec![
+            "/ip/dhcp-server/add".to_string(),
+            format!("=name=dhcp-{iface}"),
+            format!("=interface={iface}"),
+            format!("=address-pool={pname}"),
+            "=disabled=no".to_string(),
+        ];
+        ignore_dup_err(chk_trap(&self.execute(&sw)?))
+    }
+
+    pub fn setup_dns_nat(&mut self, wan: &str, dns: &str) -> Result<(), String> {
+        let dw = vec![
+            "/ip/dns/set".to_string(),
+            format!("=servers={dns}"),
+            "=allow-remote-requests=yes".to_string(),
+        ];
+        chk_trap(&self.execute(&dw)?)?;
+
+        let nw = vec![
+            "/ip/firewall/nat/add".to_string(),
+            "=chain=srcnat".to_string(),
+            format!("=out-interface={wan}"),
+            "=action=masquerade".to_string(),
+        ];
+        ignore_dup_err(chk_trap(&self.execute(&nw)?))
+    }
+
+    pub fn setup_hotspot(
+        &mut self,
+        iface: &str,
+        gw: &str,
+        net: &str,
+        range: &str,
+        dns_name: &str,
+        hs_user: &str,
+        hs_pass: &str,
+    ) -> Result<(), String> {
+        self.set_static_ip(iface, &format!("{gw}/24"), None)?;
+        let pname = format!("hs-pool-{iface}");
+        let pw = vec![
+            "/ip/pool/add".to_string(),
+            format!("=name={pname}"),
+            format!("=ranges={range}"),
+        ];
+        ignore_dup_err(chk_trap(&self.execute(&pw)?))?;
+
+        let nw = vec![
+            "/ip/dhcp-server/network/add".to_string(),
+            format!("=address={net}"),
+            format!("=gateway={gw}"),
+            format!("=dns-server={gw},8.8.8.8"),
+        ];
+        ignore_dup_err(chk_trap(&self.execute(&nw)?))?;
+
+        let hprof = format!("hsprof-{iface}");
+        let prw = vec![
+            "/ip/hotspot/profile/add".to_string(),
+            format!("=name={hprof}"),
+            format!("=hotspot-address={gw}"),
+            format!("=dns-name={dns_name}"),
+        ];
+        ignore_dup_err(chk_trap(&self.execute(&prw)?))?;
+
+        let hsw = vec![
+            "/ip/hotspot/add".to_string(),
+            format!("=name=hs-{iface}"),
+            format!("=interface={iface}"),
+            format!("=address-pool={pname}"),
+            format!("=profile={hprof}"),
+            "=disabled=no".to_string(),
+        ];
+        ignore_dup_err(chk_trap(&self.execute(&hsw)?))?;
+
+        let uw = vec![
+            "/ip/hotspot/user/add".to_string(),
+            format!("=name={hs_user}"),
+            format!("=password={hs_pass}"),
+        ];
+        ignore_dup_err(chk_trap(&self.execute(&uw)?))
+    }
+
+    pub fn ping_test(&mut self, addr: &str) -> Result<bool, String> {
+        let w = vec![
+            "/ping".to_string(),
+            format!("=address={addr}"),
+            "=count=2".to_string(),
+        ];
+        let r = self.execute(&w)?;
+        chk_trap(&r)?;
+        for x in r {
+            if x.reply == "!re" {
+                if let Some(rc) = x.attrs.get("received") {
+                    if rc != "0" {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
     fn collect_prop(&mut self, cmd: &str, prop: &str) -> Result<Vec<String>, String> {
         let w = vec![cmd.to_string(), format!("=.proplist={prop}")];
         let r = self.execute(&w)?;
@@ -361,6 +557,14 @@ fn chk_trap(r: &[Sentence]) -> Result<(), String> {
         return Err(msg);
     }
     Ok(())
+}
+
+fn ignore_dup_err(res: Result<(), String>) -> Result<(), String> {
+    match res {
+        Ok(()) => Ok(()),
+        Err(e) if e.contains("already") || e.contains("exist") || e.contains("same") => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 pub fn parse_sentence(w: &[String]) -> Sentence {

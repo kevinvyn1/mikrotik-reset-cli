@@ -40,9 +40,9 @@ cargo install --path .
 
 | Fitur | Keterangan |
 | --- | --- |
-| **Simple UI** | Jalankan `mikrotik-reset` / klik `.exe` untuk menu interaktif cepat. |
-| **Scan Lokal** | Deteksi semua MikroTik lintas port & switch (MNDP, ARP, DHCP, Route, Port `8728`/`8729`/`8291`). |
-| **Reset All (2x Confirm)** | Reset semua MikroTik lokal terhubung dengan konfirmasi 2 lapis (`[y/N]` + ketik `RESET`). |
+| **Quick Setup** | Auto-setup cepat: deteksi port WAN/LAN, pasang DHCP Client, Bridge LAN + DHCP Server dinamis, DNS, NAT Masquerade, dan ping test internet. |
+| **Custom Setup** | Atur per-port IP (Statis / Dinamis + DHCP Server), Setup Hotspot, Password, DNS & NAT, Reset Config, dan Profil Lokal. |
+| **Scan All** | Cari semua MikroTik lintas port & switch (`8728`/`8729`/`8291`), lalu langsung **Reset All** (2x konfirmasi) atau **Reset Salah Satu**. |
 | **API & API-SSL** | Mendukung port `8728` dan `8729` (`--tls --insecure`), serta RouterOS v6 & v7. |
 | **Batch & Dry-Run** | Eksekusi massal (`--hosts-file`), simulasi (`--dry-run`), export `.rsc`, dan audit log JSONL. |
 

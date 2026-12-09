@@ -36,10 +36,32 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev libgl1-mesa-dev libfontconfig1-dev pkg-config
       - name: Build release
         run: cargo build --release --target ${{ matrix.target }}
-      - name: Rename binary
+      - name: Package asset and chunk manifest
         shell: bash
-        run: cp target/${{ matrix.target }}/release/${{ matrix.bin }} ${{ matrix.asset }}
+        run: |
+          cp target/${{ matrix.target }}/release/${{ matrix.bin }} ${{ matrix.asset }}
+          python3 - <<'EOF'
+          import hashlib, os
+          asset = "${{ matrix.asset }}"
+          size = os.path.getsize(asset)
+          lines = [f"TOTAL:{size}"]
+          with open(asset, "rb") as f:
+              idx = 0
+              off = 0
+              while True:
+                  chunk = f.read(65536)
+                  if not chunk:
+                      break
+                  h = hashlib.md5(chunk).hexdigest()
+                  lines.append(f"{idx}:{off}:{len(chunk)}:{h}")
+                  idx += 1
+                  off += len(chunk)
+          with open(asset + ".chunks", "w", newline="\n") as out:
+              out.write("\n".join(lines) + "\n")
+          EOF
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: ${{ matrix.asset }}
+          files: |
+            ${{ matrix.asset }}
+            ${{ matrix.asset }}.chunks

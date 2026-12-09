@@ -297,9 +297,9 @@ impl eframe::App for App {
                 self.upd_started = true;
                 let tx = self.tx.clone();
                 let c = ctx.clone();
-                let url = rel.url.clone();
+                let rel_clone = rel.clone();
                 thread::spawn(move || {
-                    let res = download_and_apply_update(&url, |got, tot| {
+                    let res = download_and_apply_update(&rel_clone, |got, tot| {
                         let _ = tx.send(Msg::UpdateProgress(got, tot));
                         c.request_repaint();
                     });

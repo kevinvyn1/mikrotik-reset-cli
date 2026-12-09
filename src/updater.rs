@@ -1,4 +1,6 @@
+use crate::md5::md5_hex;
 use native_tls::TlsConnector;
+use std::collections::HashMap;
 use std::env;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -8,11 +10,20 @@ use std::process::{self, Command};
 use std::time::Duration;
 
 const REPO_API: &str = "https://api.github.com/repos/kevinvyn1/mikrotik-reset-cli/releases/latest";
+const CHUNK_SZ: usize = 65536;
 
 #[derive(Debug, Clone)]
 pub struct ReleaseInfo {
     pub tag: String,
     pub url: String,
+    pub chunks_url: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ChunkEntry {
+    off: usize,
+    len: usize,
+    hash: String,
 }
 
 pub fn current_version() -> &'static str {
@@ -79,7 +90,11 @@ fn split_https_url(url: &str) -> Result<(String, u16, String), String> {
     Ok((host, port, path.to_string()))
 }
 
-fn https_get_raw<F>(url: &str, mut on_chunk: F) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String>
+fn https_get_raw<F>(
+    url: &str,
+    range_hdr: Option<&str>,
+    mut on_chunk: F,
+) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String>
 where
     F: FnMut(usize, Option<usize>),
 {
@@ -96,9 +111,14 @@ where
             .connect(&host, tcp)
             .map_err(|e| format!("TLS handshake gagal: {e}"))?;
 
-        let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: mikrotik-reset-updater\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+        let mut req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: mikrotik-reset-updater\r\nAccept: */*\r\n"
         );
+        if let Some(rg) = range_hdr {
+            req.push_str(&format!("Range: {rg}\r\n"));
+        }
+        req.push_str("Connection: close\r\n\r\n");
+
         s.write_all(req.as_bytes()).map_err(|e| format!("Write error: {e}"))?;
         s.flush().map_err(|e| format!("Flush error: {e}"))?;
 
@@ -235,7 +255,7 @@ fn find_asset_url(json: &str, asset: &str) -> Option<String> {
 }
 
 pub fn check_latest_release() -> Result<Option<ReleaseInfo>, String> {
-    let (code, _, body) = https_get_raw(REPO_API, |_, _| {})?;
+    let (code, _, body) = https_get_raw(REPO_API, None, |_, _| {})?;
     if code != 200 {
         return Err(format!("GitHub API status {code}"));
     }
@@ -250,23 +270,145 @@ pub fn check_latest_release() -> Result<Option<ReleaseInfo>, String> {
     let asset = target_asset_name();
     let url = find_asset_url(&json, asset)
         .ok_or_else(|| format!("Asset '{asset}' tidak ada di rilis {tag}"))?;
+    let chunks_asset = format!("{asset}.chunks");
+    let chunks_url = find_asset_url(&json, &chunks_asset);
 
-    Ok(Some(ReleaseInfo { tag, url }))
+    Ok(Some(ReleaseInfo {
+        tag,
+        url,
+        chunks_url,
+    }))
 }
 
-pub fn download_and_apply_update<F>(url: &str, mut on_progress: F) -> Result<(), String>
+fn parse_manifest(raw: &str) -> Result<(usize, Vec<ChunkEntry>), String> {
+    let mut tot = None;
+    let mut list = Vec::new();
+    for ln in raw.lines() {
+        let t = ln.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some(sz) = t.strip_prefix("TOTAL:") {
+            tot = sz.trim().parse::<usize>().ok();
+            continue;
+        }
+        let parts: Vec<&str> = t.split(':').collect();
+        if parts.len() == 4 {
+            let off = parts[1].parse::<usize>().map_err(|_| "Manifest offset error")?;
+            let len = parts[2].parse::<usize>().map_err(|_| "Manifest len error")?;
+            list.push(ChunkEntry {
+                off,
+                len,
+                hash: parts[3].to_string(),
+            });
+        }
+    }
+    let total = tot.ok_or_else(|| "TOTAL tidak ada di manifest".to_string())?;
+    Ok((total, list))
+}
+
+fn local_chunk_map(cur: &Path) -> HashMap<String, Vec<u8>> {
+    let mut map = HashMap::new();
+    if let Ok(bytes) = fs::read(cur) {
+        for ch in bytes.chunks(CHUNK_SZ) {
+            let h = md5_hex(ch);
+            map.entry(h).or_insert_with(|| ch.to_vec());
+        }
+    }
+    map
+}
+
+fn try_delta_download<F>(
+    rel: &ReleaseInfo,
+    cur: &Path,
+    on_progress: &mut F,
+) -> Result<Vec<u8>, String>
 where
     F: FnMut(usize, Option<usize>),
 {
-    let (code, _, bytes) = https_get_raw(url, |got, tot| on_progress(got, tot))?;
+    let curl = rel
+        .chunks_url
+        .as_deref()
+        .ok_or_else(|| "Manifest chunks tidak tersedia".to_string())?;
+    let (code, _, mbytes) = https_get_raw(curl, None, |_, _| {})?;
     if code != 200 {
-        return Err(format!("Gagal download update (HTTP {code})"));
+        return Err(format!("Manifest HTTP {code}"));
     }
+    let mstr = String::from_utf8_lossy(&mbytes);
+    let (total, entries) = parse_manifest(&mstr)?;
+    let lmap = local_chunk_map(cur);
+
+    let mut out = vec![0u8; total];
+    let mut missing: Vec<(usize, usize)> = Vec::new();
+    let mut done_bytes = 0usize;
+
+    for e in &entries {
+        if let Some(local_bytes) = lmap.get(&e.hash) {
+            if local_bytes.len() == e.len && e.off + e.len <= total {
+                out[e.off..e.off + e.len].copy_from_slice(local_bytes);
+                done_bytes += e.len;
+                continue;
+            }
+        }
+        let end = e.off + e.len - 1;
+        if let Some(last) = missing.last_mut() {
+            if last.1 + 1 == e.off {
+                last.1 = end;
+                continue;
+            }
+        }
+        missing.push((e.off, end));
+    }
+
+    on_progress(done_bytes, Some(total));
+
+    for (start, end) in missing {
+        let rg = format!("bytes={start}-{end}");
+        let expected = end - start + 1;
+        let (rc, _, part) = https_get_raw(&rel.url, Some(&rg), |got, _| {
+            on_progress((done_bytes + got).min(total), Some(total));
+        })?;
+        if rc == 200 && part.len() == total {
+            return Ok(part);
+        }
+        if rc != 206 || part.len() != expected {
+            return Err(format!("Range download gagal (HTTP {rc}, got {})", part.len()));
+        }
+        out[start..=end].copy_from_slice(&part);
+        done_bytes += expected;
+        on_progress(done_bytes.min(total), Some(total));
+    }
+
+    for e in &entries {
+        if md5_hex(&out[e.off..e.off + e.len]) != e.hash {
+            return Err("Verifikasi hash delta gagal".to_string());
+        }
+    }
+
+    Ok(out)
+}
+
+pub fn download_and_apply_update<F>(rel: &ReleaseInfo, mut on_progress: F) -> Result<(), String>
+where
+    F: FnMut(usize, Option<usize>),
+{
+    let cur = env::current_exe().map_err(|e| format!("Gagal cek path exe: {e}"))?;
+
+    let bytes = match try_delta_download(rel, &cur, &mut on_progress) {
+        Ok(b) => b,
+        Err(_) => {
+            let (code, _, full) = https_get_raw(&rel.url, None, |got, tot| on_progress(got, tot))?;
+            if code != 200 {
+                return Err(format!("Gagal download update (HTTP {code})"));
+            }
+            full
+        }
+    };
+
     if bytes.len() < 100_000 {
         return Err("File update tidak valid atau terlalu kecil".to_string());
     }
 
-    let cur = env::current_exe().map_err(|e| format!("Gagal cek path exe: {e}"))?;
     apply_binary(&cur, &bytes)?;
 
     Command::new(&cur)
@@ -310,16 +452,26 @@ mod tests {
 
     #[test]
     fn compares_semver_tags() {
-        assert!(is_newer("v0.6.0", "0.5.0"));
+        assert!(is_newer("v0.7.0", "0.6.0"));
         assert!(is_newer("v1.0.0", "0.9.9"));
-        assert!(!is_newer("v0.5.0", "0.5.0"));
-        assert!(!is_newer("v0.4.9", "0.5.0"));
+        assert!(!is_newer("v0.6.0", "0.6.0"));
+        assert!(!is_newer("v0.5.9", "0.6.0"));
     }
 
     #[test]
     fn extracts_release_fields() {
-        let j = r#"{"tag_name":"v0.6.0","assets":[{"browser_download_url":"https://github.com/a/b/releases/download/v0.6.0/mikrotik-reset-windows-x86_64.exe"}]}"#;
-        assert_eq!(extract_json_str(j, "tag_name").as_deref(), Some("v0.6.0"));
+        let j = r#"{"tag_name":"v0.7.0","assets":[{"browser_download_url":"https://github.com/a/b/releases/download/v0.7.0/mikrotik-reset-windows-x86_64.exe"},{"browser_download_url":"https://github.com/a/b/releases/download/v0.7.0/mikrotik-reset-windows-x86_64.exe.chunks"}]}"#;
+        assert_eq!(extract_json_str(j, "tag_name").as_deref(), Some("v0.7.0"));
         assert!(find_asset_url(j, "mikrotik-reset-windows-x86_64.exe").is_some());
+        assert!(find_asset_url(j, "mikrotik-reset-windows-x86_64.exe.chunks").is_some());
+    }
+
+    #[test]
+    fn parses_chunk_manifest() {
+        let m = "TOTAL:131072\n0:0:65536:abc\n1:65536:65536:def\n";
+        let (tot, list) = parse_manifest(m).unwrap();
+        assert_eq!(tot, 131072);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[1].off, 65536);
     }
 }

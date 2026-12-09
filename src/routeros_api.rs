@@ -6,6 +6,21 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::thread;
 use std::time::{Duration, Instant};
 
+fn b64_encode(inp: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((inp.len() + 2) / 3 * 4);
+    for c in inp.chunks(3) {
+        let b0 = c[0] as usize;
+        let b1 = if c.len() > 1 { c[1] as usize } else { 0 };
+        let b2 = if c.len() > 2 { c[2] as usize } else { 0 };
+        out.push(T[b0 >> 2] as char);
+        out.push(T[((b0 & 3) << 4) | (b1 >> 4)] as char);
+        out.push(if c.len() > 1 { T[((b1 & 15) << 2) | (b2 >> 6)] as char } else { '=' });
+        out.push(if c.len() > 2 { T[b2 & 63] as char } else { '=' });
+    }
+    out
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sentence {
     pub reply: String,
@@ -42,11 +57,96 @@ impl Write for ApiStream {
     }
 }
 
+pub enum Transport {
+    Api(ApiStream),
+    Rest {
+        host: String,
+        port: u16,
+        tls: bool,
+        auth: String,
+    },
+    Telnet(TcpStream),
+}
+
 pub struct RouterOsClient {
     s: ApiStream,
+    tr: Option<Transport>,
 }
 
 impl RouterOsClient {
+    pub fn connect_hybrid(h: &str, pt: u16, to: u64, tls: bool, ins: bool, u: &str, pw: &str) -> Result<Self, String> {
+        if let Ok(mut c) = Self::connect(h, pt, to.min(3), tls, ins) {
+            if c.login(u, pw).is_ok() {
+                return Ok(c);
+            }
+        }
+        let alt_pt = if pt == 8728 { 8729 } else { 8728 };
+        if let Ok(mut c) = Self::connect(h, alt_pt, 2, alt_pt == 8729, true) {
+            if c.login(u, pw).is_ok() {
+                return Ok(c);
+            }
+        }
+        for (rp, rtls) in [(443u16, true), (80u16, false)] {
+            if let Ok(c) = Self::connect_rest(h, rp, rtls, u, pw) {
+                return Ok(c);
+            }
+        }
+        if let Ok(c) = Self::connect_telnet(h, 23, u, pw) {
+            return Ok(c);
+        }
+        Err(format!(
+            "Semua metode gagal ke {h} (API 8728/8729, REST 443/80, Telnet 23). Jika hanya Winbox:8291 yang terbuka, aktifkan 'api' atau 'www/www-ssl' di IP > Services."
+        ))
+    }
+
+    fn connect_rest(h: &str, pt: u16, tls: bool, u: &str, pw: &str) -> Result<Self, String> {
+        let auth = b64_encode(format!("{u}:{pw}").as_bytes());
+        let (code, _) = rest_req(h, pt, tls, &auth, "GET", "/rest/system/identity", None)?;
+        if code == 200 {
+            let dummy = TcpStream::connect((h, pt)).map_err(|e| e.to_string())?;
+            Ok(Self {
+                s: ApiStream::Plain(dummy),
+                tr: Some(Transport::Rest {
+                    host: h.to_string(),
+                    port: pt,
+                    tls,
+                    auth,
+                }),
+            })
+        } else {
+            Err(format!("REST HTTP {code}"))
+        }
+    }
+
+    fn connect_telnet(h: &str, pt: u16, u: &str, pw: &str) -> Result<Self, String> {
+        let addr = format!("{h}:{pt}")
+            .to_socket_addrs()
+            .map_err(|e| e.to_string())?
+            .next()
+            .ok_or_else(|| "Invalid addr".to_string())?;
+        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+            .map_err(|e| e.to_string())?;
+        let _ = s.set_read_timeout(Some(Duration::from_millis(800)));
+        let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+        let mut buf = [0u8; 1024];
+        let _ = s.read(&mut buf);
+        s.write_all(format!("{u}\r\n").as_bytes()).map_err(|e| e.to_string())?;
+        thread::sleep(Duration::from_millis(200));
+        let _ = s.read(&mut buf);
+        s.write_all(format!("{pw}\r\n").as_bytes()).map_err(|e| e.to_string())?;
+        thread::sleep(Duration::from_millis(300));
+        let n = s.read(&mut buf).unwrap_or(0);
+        let resp = String::from_utf8_lossy(&buf[..n]);
+        if resp.contains("Login incorrect") || resp.contains("failed") {
+            return Err("Telnet login failed".to_string());
+        }
+        let dummy = s.try_clone().map_err(|e| e.to_string())?;
+        Ok(Self {
+            s: ApiStream::Plain(dummy),
+            tr: Some(Transport::Telnet(s)),
+        })
+    }
+
     pub fn connect(h: &str, pt: u16, to: u64, tls: bool, ins: bool) -> io::Result<Self> {
         let a = format!("{h}:{pt}")
             .to_socket_addrs()?
@@ -72,7 +172,7 @@ impl RouterOsClient {
             ApiStream::Plain(tcp)
         };
 
-        Ok(Self { s })
+        Ok(Self { s, tr: None })
     }
 
     pub fn login(&mut self, u: &str, pw: &str) -> Result<(), String> {
@@ -836,6 +936,12 @@ impl RouterOsClient {
     }
 
     pub fn execute(&mut self, w: &[String]) -> Result<Vec<Sentence>, String> {
+        if let Some(Transport::Rest { host, port, tls, auth }) = &self.tr {
+            return exec_rest(host, *port, *tls, auth, w);
+        }
+        if let Some(Transport::Telnet(ts)) = &mut self.tr {
+            return exec_telnet(ts, w);
+        }
         self.wr_sent(w)
             .map_err(|e| format!("Failed sending RouterOS API command: {e}"))?;
 
@@ -901,6 +1007,118 @@ pub fn wait_until_online(h: &str, pt: u16, mx: u64) -> Result<u64, String> {
     Err(format!(
         "Timeout: {h}:{pt} tidak kembali online dalam {mx} detik"
     ))
+}
+
+fn rest_req(
+    h: &str,
+    pt: u16,
+    tls: bool,
+    auth: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<(u16, String), String> {
+    let addr = format!("{h}:{pt}")
+        .to_socket_addrs()
+        .map_err(|e| e.to_string())?
+        .next()
+        .ok_or_else(|| "Invalid REST addr".to_string())?;
+    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|e| e.to_string())?;
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(4)));
+    let b = body.unwrap_or("");
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {h}\r\nAuthorization: Basic {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+        b.len()
+    );
+    let mut raw = Vec::new();
+    if tls {
+        let c = TlsConnector::builder()
+            .danger_accept_invalid_certs(true)
+            .danger_accept_invalid_hostnames(true)
+            .build()
+            .map_err(|e| e.to_string())?;
+        let mut s = c.connect(h, tcp).map_err(|e| e.to_string())?;
+        s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+        let _ = s.read_to_end(&mut raw);
+    } else {
+        let mut s = tcp;
+        s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+        let _ = s.read_to_end(&mut raw);
+    }
+    let txt = String::from_utf8_lossy(&raw).into_owned();
+    let code = txt
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|x| x.parse::<u16>().ok())
+        .unwrap_or(0);
+    let bpart = txt.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+    Ok((code, bpart))
+}
+
+fn exec_rest(h: &str, pt: u16, tls: bool, auth: &str, w: &[String]) -> Result<Vec<Sentence>, String> {
+    let cmd = w.first().map(String::as_str).unwrap_or("");
+    let is_print = cmd.ends_with("/print") || cmd == "/ping";
+    let base = cmd.trim_end_matches("/print");
+    let path = if base.starts_with("/rest") {
+        base.to_string()
+    } else {
+        format!("/rest{base}")
+    };
+    let (method, body) = if is_print {
+        ("GET", None)
+    } else {
+        let mut kv = Vec::new();
+        for x in w.iter().skip(1) {
+            if let Some(rest) = x.strip_prefix('=') {
+                if let Some((k, v)) = rest.split_once('=') {
+                    kv.push(format!("\"{k}\":\"{v}\""));
+                }
+            }
+        }
+        ("POST", Some(format!("{{{}}}", kv.join(","))))
+    };
+    let (code, resp) = rest_req(h, pt, tls, auth, method, &path, body.as_deref())?;
+    if code >= 400 || code == 0 {
+        return Err(format!("REST error HTTP {code}: {resp}"));
+    }
+    let mut out = Vec::new();
+    for obj in resp.split('{').skip(1) {
+        let mut attrs = HashMap::new();
+        for pair in obj.split(',') {
+            if let Some((k, v)) = pair.split_once(':') {
+                let kc = k.trim().trim_matches('"').to_string();
+                let vc = v.trim().trim_end_matches('}').trim_end_matches(']').trim_matches('"').to_string();
+                if !kc.is_empty() {
+                    attrs.insert(kc, vc);
+                }
+            }
+        }
+        if !attrs.is_empty() {
+            out.push(Sentence { reply: "!re".to_string(), attrs });
+        }
+    }
+    out.push(Sentence { reply: "!done".to_string(), attrs: HashMap::new() });
+    Ok(out)
+}
+
+fn exec_telnet(s: &mut TcpStream, w: &[String]) -> Result<Vec<Sentence>, String> {
+    let cmd = w.first().map(String::as_str).unwrap_or("").replace('/', " ");
+    let mut line = cmd.trim().to_string();
+    for x in w.iter().skip(1) {
+        if let Some(rest) = x.strip_prefix('=') {
+            if !rest.starts_with('.') {
+                line.push(' ');
+                line.push_str(rest);
+            }
+        }
+    }
+    line.push_str("\r\n");
+    s.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
+    thread::sleep(Duration::from_millis(250));
+    let mut buf = [0u8; 4096];
+    let _ = s.read(&mut buf);
+    Ok(vec![Sentence { reply: "!done".to_string(), attrs: HashMap::new() }])
 }
 
 fn yn(v: bool) -> &'static str {

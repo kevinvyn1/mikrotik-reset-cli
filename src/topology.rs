@@ -59,20 +59,15 @@ pub fn fetch_live_topology(
     u: &str,
     pw: &str,
 ) -> Result<TopoTree, String> {
-    if let Ok(mut c) = RouterOsClient::connect(host, pt, 3, tls, tls) {
-        if c.login(u, pw).is_ok() {
-            return build_from_router(&mut c, host);
-        }
+    if let Ok(mut c) = RouterOsClient::connect_hybrid(host, pt, 3, tls, true, u, pw) {
+        return build_from_router(&mut c, host);
     }
 
     let ds = discover_detailed(host, pt, 2, tls, tls, u, pw);
     for d in &ds {
-        if d.api || d.tls {
-            let (ep, et) = if d.api && !tls { (8728, false) } else { (8729, true) };
-            if let Ok(mut c) = RouterOsClient::connect(&d.ip, ep, 3, et, true) {
-                if c.login(u, pw).is_ok() {
-                    return build_from_router(&mut c, &d.ip);
-                }
+        if d.api || d.tls || d.web || d.telnet {
+            if let Ok(mut c) = RouterOsClient::connect_hybrid(&d.ip, pt, 2, tls, true, u, pw) {
+                return build_from_router(&mut c, &d.ip);
             }
         }
     }

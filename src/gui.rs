@@ -128,6 +128,56 @@ struct App {
     tx: Sender<Msg>,
 }
 
+fn handle_window_resize(ctx: &egui::Context, r: Rect) {
+    let m = 7.0;
+    let pos = ctx.input(|i| i.pointer.hover_pos());
+    let down = ctx.input(|i| i.pointer.primary_pressed());
+    if let Some(p) = pos {
+        let left = (p.x - r.left()).abs() < m;
+        let right = (r.right() - p.x).abs() < m;
+        let top = (p.y - r.top()).abs() < m;
+        let bot = (r.bottom() - p.y).abs() < m;
+        let dir = match (left, right, top, bot) {
+            (true, false, true, false) => Some((egui::ResizeDirection::NorthWest, egui::CursorIcon::ResizeNwSe)),
+            (false, true, true, false) => Some((egui::ResizeDirection::NorthEast, egui::CursorIcon::ResizeNeSw)),
+            (true, false, false, true) => Some((egui::ResizeDirection::SouthWest, egui::CursorIcon::ResizeNeSw)),
+            (false, true, false, true) => Some((egui::ResizeDirection::SouthEast, egui::CursorIcon::ResizeNwSe)),
+            (true, false, false, false) => Some((egui::ResizeDirection::West, egui::CursorIcon::ResizeHorizontal)),
+            (false, true, false, false) => Some((egui::ResizeDirection::East, egui::CursorIcon::ResizeHorizontal)),
+            (false, false, true, false) => Some((egui::ResizeDirection::North, egui::CursorIcon::ResizeVertical)),
+            (false, false, false, true) => Some((egui::ResizeDirection::South, egui::CursorIcon::ResizeVertical)),
+            _ => None,
+        };
+        if let Some((d, cur)) = dir {
+            ctx.set_cursor_icon(cur);
+            if down {
+                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(d));
+            }
+        }
+    }
+}
+
+fn win_ctrl_btn(ui: &mut egui::Ui, kind: u8, pal: &Palette) -> bool {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(26.0, 22.0), Sense::click());
+    let bg = if resp.hovered() { pal.btn_h } else { pal.card };
+    ui.painter().rect_filled(r, Rounding::same(6.0), bg);
+    let c = r.center();
+    let st = Stroke::new(1.4, pal.white);
+    match kind {
+        0 => {
+            ui.painter().line_segment([Pos2::new(c.x - 4.5, c.y), Pos2::new(c.x + 4.5, c.y)], st);
+        }
+        1 => {
+            ui.painter().rect_stroke(Rect::from_center_size(c, Vec2::splat(8.0)), Rounding::same(1.5), st);
+        }
+        _ => {
+            ui.painter().line_segment([Pos2::new(c.x - 4.0, c.y - 4.0), Pos2::new(c.x + 4.0, c.y + 4.0)], st);
+            ui.painter().line_segment([Pos2::new(c.x + 4.0, c.y - 4.0), Pos2::new(c.x - 4.0, c.y + 4.0)], st);
+        }
+    }
+    resp.clicked()
+}
+
 impl App {
     fn new(cp: PathBuf, pr: String, ek: String) -> Self {
         let cfg = load_local_config(&cp, &pr, if ek.is_empty() { None } else { Some(&ek) })
@@ -323,6 +373,7 @@ impl App {
 pub fn run_gui(cp: &Path, pr: &str, ek: Option<&str>) -> Result<(), String> {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_decorations(false)
             .with_resizable(true)
             .with_inner_size([940.0, 660.0])
             .with_min_inner_size([780.0, 560.0]),
@@ -386,10 +437,7 @@ fn apply_visuals(ctx: &egui::Context, pal: &Palette) {
 }
 
 fn connect_api(h: &str, pt: u16, tls: bool, u: &str, pw: &str) -> Result<RouterOsClient, String> {
-    let mut c = RouterOsClient::connect(h, pt, 10, tls, tls)
-        .map_err(|e| format!("Koneksi gagal ke {h}:{pt}: {e}"))?;
-    c.login(u, pw)?;
-    Ok(c)
+    RouterOsClient::connect_hybrid(h, pt, 3, tls, true, u, pw)
 }
 
 fn parse_cidr(cidr: &str) -> Result<(String, String, String), String> {
@@ -418,6 +466,11 @@ impl eframe::App for App {
                 Msg::Log(s) => self.log(s),
                 Msg::Ports(ps) => self.ports = ps,
                 Msg::Scan(ds) => {
+                    if self.h == "192.168.88.1" {
+                        if let Some(first) = ds.first() {
+                            self.h = first.ip.clone();
+                        }
+                    }
                     self.devs = ds;
                     self.sel_dev = 0;
                     self.rst_step = 0;
@@ -482,6 +535,7 @@ impl eframe::App for App {
             .frame(egui::Frame::none().fill(pal.bg))
             .show(ctx, |ui| {
                 let win_rect = ui.max_rect();
+                handle_window_resize(ctx, win_rect);
                 draw_liquid_bg(ctx, ui.painter(), win_rect, self.theme == Theme::LiquidGlass);
                 draw_snow(ctx, ui.painter(), win_rect, xmas_t);
 
@@ -489,14 +543,35 @@ impl eframe::App for App {
                     .fill(Color32::TRANSPARENT)
                     .inner_margin(14.0)
                     .show(ui, |ui| {
-                        if let Some((cpu, ram, up)) = &self.health {
-                            ui.label(
-                                RichText::new(format!("CPU {cpu}%  |  RAM {ram}%  |  Uptime {up}"))
-                                    .size(11.5)
-                                    .color(pal.accent),
-                            );
-                            ui.add_space(6.0);
-                        }
+                        ui.horizontal(|ui| {
+                            ui.set_min_width(ui.available_width());
+                            let drag_w = (ui.available_width() - 96.0).max(120.0);
+                            let (drect, dresp) = ui.allocate_exact_size(Vec2::new(drag_w, 22.0), Sense::drag());
+                            if dresp.dragged() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                            }
+                            if let Some((cpu, ram, up)) = &self.health {
+                                let g = ui.painter().layout_no_wrap(
+                                    format!("CPU {cpu}%  |  RAM {ram}%  |  Uptime {up}"),
+                                    egui::FontId::proportional(11.5),
+                                    pal.accent,
+                                );
+                                ui.painter().galley(Pos2::new(drect.left(), drect.center().y - g.size().y * 0.5), g, pal.accent);
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if win_ctrl_btn(ui, 2, &pal) {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+                                if win_ctrl_btn(ui, 1, &pal) {
+                                    let mx = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!mx));
+                                }
+                                if win_ctrl_btn(ui, 0, &pal) {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                                }
+                            });
+                        });
+                        ui.add_space(6.0);
 
                         if let Some(rel) = self.upd_info.clone() {
                             self.ui_update(ui, ctx, &rel, &pal);
@@ -644,6 +719,56 @@ impl eframe::App for App {
                     });
             });
     }
+}
+
+fn handle_window_resize(ctx: &egui::Context, r: Rect) {
+    let m = 7.0;
+    let pos = ctx.input(|i| i.pointer.hover_pos());
+    let down = ctx.input(|i| i.pointer.primary_pressed());
+    if let Some(p) = pos {
+        let left = (p.x - r.left()).abs() < m;
+        let right = (r.right() - p.x).abs() < m;
+        let top = (p.y - r.top()).abs() < m;
+        let bot = (r.bottom() - p.y).abs() < m;
+        let dir = match (left, right, top, bot) {
+            (true, false, true, false) => Some((egui::ResizeDirection::NorthWest, egui::CursorIcon::ResizeNwSe)),
+            (false, true, true, false) => Some((egui::ResizeDirection::NorthEast, egui::CursorIcon::ResizeNeSw)),
+            (true, false, false, true) => Some((egui::ResizeDirection::SouthWest, egui::CursorIcon::ResizeNeSw)),
+            (false, true, false, true) => Some((egui::ResizeDirection::SouthEast, egui::CursorIcon::ResizeNwSe)),
+            (true, false, false, false) => Some((egui::ResizeDirection::West, egui::CursorIcon::ResizeHorizontal)),
+            (false, true, false, false) => Some((egui::ResizeDirection::East, egui::CursorIcon::ResizeHorizontal)),
+            (false, false, true, false) => Some((egui::ResizeDirection::North, egui::CursorIcon::ResizeVertical)),
+            (false, false, false, true) => Some((egui::ResizeDirection::South, egui::CursorIcon::ResizeVertical)),
+            _ => None,
+        };
+        if let Some((d, cur)) = dir {
+            ctx.set_cursor_icon(cur);
+            if down {
+                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(d));
+            }
+        }
+    }
+}
+
+fn win_ctrl_btn(ui: &mut egui::Ui, kind: u8, pal: &Palette) -> bool {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(26.0, 22.0), Sense::click());
+    let bg = if resp.hovered() { pal.btn_h } else { pal.card };
+    ui.painter().rect_filled(r, Rounding::same(6.0), bg);
+    let c = r.center();
+    let st = Stroke::new(1.4, pal.white);
+    match kind {
+        0 => {
+            ui.painter().line_segment([Pos2::new(c.x - 4.5, c.y), Pos2::new(c.x + 4.5, c.y)], st);
+        }
+        1 => {
+            ui.painter().rect_stroke(Rect::from_center_size(c, Vec2::splat(8.0)), Rounding::same(1.5), st);
+        }
+        _ => {
+            ui.painter().line_segment([Pos2::new(c.x - 4.0, c.y - 4.0), Pos2::new(c.x + 4.0, c.y + 4.0)], st);
+            ui.painter().line_segment([Pos2::new(c.x + 4.0, c.y - 4.0), Pos2::new(c.x - 4.0, c.y + 4.0)], st);
+        }
+    }
+    resp.clicked()
 }
 
 impl App {
@@ -1084,6 +1209,7 @@ impl App {
                         for (i, d) in self.devs.iter().enumerate() {
                             if ui.selectable_label(self.sel_dev == i, RichText::new(d.label()).color(pal.white).size(12.5)).clicked() {
                                 self.sel_dev = i;
+                                self.h = d.ip.clone();
                             }
                         }
                     });

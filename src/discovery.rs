@@ -33,6 +33,8 @@ pub struct FoundDevice {
     pub api: bool,
     pub tls: bool,
     pub winbox: bool,
+    pub web: bool,
+    pub telnet: bool,
 }
 
 impl FoundDevice {
@@ -43,6 +45,12 @@ impl FoundDevice {
         }
         if self.tls {
             ps.push("TLS:8729");
+        }
+        if self.web {
+            ps.push("REST/Web:80/443");
+        }
+        if self.telnet {
+            ps.push("Telnet:23");
         }
         if self.winbox {
             ps.push("Winbox:8291");
@@ -171,10 +179,12 @@ fn scan_subnets(
             let api = probe_port(ip, 8728);
             let tls = probe_port(ip, 8729);
             let wb = probe_port(ip, 8291);
+            let web = (api || tls || wb) && (probe_port(ip, 443) || probe_port(ip, 80));
+            let tel = (api || tls || wb) && probe_port(ip, 23);
             if api || tls || wb {
                 let s = ip.to_string();
                 let mut g = res.lock().unwrap();
-                g.insert(s.clone(), (s, api, tls, wb));
+                g.insert(s.clone(), (s, api, tls, wb, web, tel));
             }
         }));
     }
@@ -185,7 +195,7 @@ fn scan_subnets(
 
     let raw_map = res.lock().unwrap();
     let mut out = BTreeMap::new();
-    for (ip, (_, api, tls, winbox)) in raw_map.iter() {
+    for (ip, (_, api, tls, winbox, web, telnet)) in raw_map.iter() {
         let (id, pf, bd) = meta.get(ip).cloned().unwrap_or_default();
         let kind = classify_device(&pf, &bd, *api, *tls, *winbox);
         out.insert(
@@ -198,6 +208,8 @@ fn scan_subnets(
                 api: *api,
                 tls: *tls,
                 winbox: *winbox,
+                web: *web,
+                telnet: *telnet,
             },
         );
     }
@@ -300,6 +312,8 @@ pub fn discover_detailed(
                     api: false,
                     tls: false,
                     winbox: false,
+                    web: false,
+                    telnet: false,
                 },
             );
         }

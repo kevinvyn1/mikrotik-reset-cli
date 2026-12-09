@@ -1,20 +1,14 @@
 <div align="center">
 
-```text
-  __  __ _ _              _   _ _      ____                _   
- |  \/  (_) | ___ __ ___ | |_(_) | __ |  _ \ ___  ___  ___| |_ 
- | |\/| | | |/ / '__/ _ \| __| | |/ / | |_) / _ \/ __|/ _ \ __|
- | |  | | |   <| | | (_) | |_| |   <  |  _ <  __/\__ \  __/ |_ 
- |_|  |_|_|_|\_\_|  \___/ \__|_|_|\_\ |_| \_\___||___/\___|\__|
-```
+<img src="https://api.iconify.design/fa6-solid/network-wired.svg?color=%23d1d5db" width="56" height="56" alt="mikrotik-reset-cli" />
 
 # mikrotik-reset-cli
 
-**Fast, lightweight Rust CLI & Interactive UI for MikroTik RouterOS password & local configuration management.**
+**Standalone Rust CLI & UI untuk reset password dan konfigurasi MikroTik RouterOS.**
 
-![Rust](https://img.shields.io/badge/Rust-2021-orange?logo=rust)
-![License](https://img.shields.io/badge/License-MIT-blue)
-![RouterOS](https://img.shields.io/badge/RouterOS-v6%20%7C%20v7-red)
+![Rust](https://img.shields.io/badge/Rust-2021-374151?style=flat-square)
+![Release](https://img.shields.io/badge/Download-.EXE-111827?style=flat-square)
+![License](https://img.shields.io/badge/License-MIT-4b5563?style=flat-square)
 
 </div>
 
@@ -22,72 +16,42 @@
 
 ## Introduce
 
-`mikrotik-reset-cli` adalah tool berbasis **Rust** untuk mereset kata sandi user, mereset konfigurasi **MikroTik RouterOS** via RouterOS API (`8728`) maupun API-SSL (`8729`), serta mengelola profil konfigurasi lokal terenkripsi. Dilengkapi **Menu UI Interaktif** agar langsung bisa dieksekusi tanpa ribet, dan **CLI 1-baris** untuk automasi & batch multi-router.
+`mikrotik-reset-cli` adalah tool native berbasis **Rust** untuk reset password user, scan semua MikroTik di jaringan lokal (lintas port & switch), serta reset konfigurasi **MikroTik RouterOS** via API (`8728`) dan API-SSL (`8729`). Tersedia dalam bentuk **file `.exe` standalone** siap pakai tanpa perlu install Rust, Git, atau komponen tambahan.
 
 ---
 
-## Installing
+## Download & Installing
 
-### 1. Install Rust & Cargo
-```bash
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-```
-Pastikan sudah terpasang:
-```bash
-rustc --version
-cargo --version
-```
+### Cara 1: Download `.exe` Langsung (Tanpa Install Apapun)
+1. Buka halaman **[GitHub Releases](https://github.com/kevinvyn1/mikrotik-reset-cli/releases/latest)**.
+2. Download `mikrotik-reset-windows-x86_64.exe` (Windows), `mikrotik-reset-linux-x86_64` (Linux), atau `mikrotik-reset-macos-arm64` (macOS).
+3. Jalankan langsung file `.exe` tersebut.
 
-### 2. Clone & Install
+### Cara 2: Build dari Source
 ```bash
 git clone https://github.com/kevinvyn1/mikrotik-reset-cli.git
 cd mikrotik-reset-cli
 cargo install --path .
 ```
 
-### 3. Jalankan
-```bash
-mikrotik-reset
-```
-
 ---
 
 ## Features
 
-| Fitur | Deskripsi |
+| Fitur | Keterangan |
 | --- | --- |
-| **Interactive Menu UI** | Jalankan `mikrotik-reset` tanpa argumen untuk mode menu cepat dengan nilai default. |
-| **Scan Semua MikroTik Lokal** | Cari semua MikroTik di jaringan lokal (MNDP + `/ip/neighbor` + scan port API subnet lokal), termasuk yang tidak muncul di Winbox (`scan`). |
-| **Reset All (Auto-Discovery + 2x Confirm)** | Deteksi semua jaringan MikroTik lokal (MNDP UDP `5678` + `/ip/neighbor` + scan subnet lokal) lalu reset semuanya dengan konfirmasi 2x (`[y/N]` + ketik `RESET`). |
-| **API & API-SSL (TLS)** | Mendukung port `8728` (plaintext) dan `8729` (`--tls --insecure` untuk sertifikat self-signed). |
-| **RouterOS v6 & v7** | Mendukung login modern (v6.43+/v7) dan legacy MD5 challenge (`< v6.43`). |
-| **Batch Multi-Router** | Eksekusi massal ke banyak router sekaligus lewat `--hosts-file`. |
-| **Dry-Run Mode** | Validasi koneksi, target user, dan script `--run-after-reset` sebelum eksekusi (`--dry-run`). |
-| **Backup & Export `.rsc`** | Simpan backup biner (`--backup-name`) dan export script teks (`--export-rsc`) sebelum reset. |
-| **Post-Reset Polling** | Pantau router hingga kembali online setelah reboot (`--wait-online`). |
-| **Multi-Profile Terenkripsi** | Simpan banyak profil lokal (`--profile`) dengan enkripsi (`--encrypt-key`). |
-| **Audit Log JSONL** | Catat setiap aktivitas reset ke file log (`--log-file`). |
-| **CI/CD & Auto-Release** | GitHub Actions otomatis untuk `cargo test` dan build binary release lintas OS. |
+| **Simple UI** | Jalankan `mikrotik-reset` / klik `.exe` untuk menu interaktif cepat. |
+| **Scan Lokal** | Deteksi semua MikroTik lintas port & switch (MNDP, ARP, DHCP, Route, Port `8728`/`8729`/`8291`). |
+| **Reset All (2x Confirm)** | Reset semua MikroTik lokal terhubung dengan konfirmasi 2 lapis (`[y/N]` + ketik `RESET`). |
+| **API & API-SSL** | Mendukung port `8728` dan `8729` (`--tls --insecure`), serta RouterOS v6 & v7. |
+| **Batch & Dry-Run** | Eksekusi massal (`--hosts-file`), simulasi (`--dry-run`), export `.rsc`, dan audit log JSONL. |
 
-### Contoh Penggunaan Cepat
+### Contoh Cepat
 ```bash
-# 1. Menu UI Interaktif
 mikrotik-reset
-
-# 2. Scan Semua MikroTik Lokal (termasuk yang tidak muncul di Winbox)
 mikrotik-reset scan --host 192.168.88.1 --user admin
-
-# 2. Reset Password User
 mikrotik-reset reset-password --host 192.168.88.1 --user admin --new-password passbaru
-
-# 3. Reset Konfigurasi + Export .rsc + Tunggu Online
-mikrotik-reset reset-config --host 192.168.88.1 --user admin --export-rsc backup.rsc --wait-online 120 --yes
-
-# 4. Reset All (auto-scan semua MikroTik lokal terhubung, dengan konfirmasi 2x)
-mikrotik-reset reset-all --host 192.168.88.1 --user admin --new-password passbaru --log-file audit.jsonl
-
-# 5. Simpan Profil Lokal Terenkripsi
-mikrotik-reset save-local --profile kantor --host 192.168.88.1 --port 8729 --tls --user admin --encrypt-key mysecret
+mikrotik-reset reset-all --host 192.168.88.1 --user admin --new-password passbaru
 ```
 
 ---

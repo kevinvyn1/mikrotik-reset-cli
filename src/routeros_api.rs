@@ -1,7 +1,10 @@
+use crate::md5::{decode_hex, md5_hex};
+use native_tls::{TlsConnector, TlsStream};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sentence {
@@ -9,12 +12,48 @@ pub struct Sentence {
     pub attrs: HashMap<String, String>,
 }
 
+enum ApiStream {
+    Plain(TcpStream),
+    Tls(TlsStream<TcpStream>),
+}
+
+impl Read for ApiStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            ApiStream::Plain(s) => s.read(buf),
+            ApiStream::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for ApiStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            ApiStream::Plain(s) => s.write(buf),
+            ApiStream::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            ApiStream::Plain(s) => s.flush(),
+            ApiStream::Tls(s) => s.flush(),
+        }
+    }
+}
+
 pub struct RouterOsClient {
-    stream: TcpStream,
+    stream: ApiStream,
 }
 
 impl RouterOsClient {
-    pub fn connect(host: &str, port: u16, timeout_secs: u64) -> io::Result<Self> {
+    pub fn connect(
+        host: &str,
+        port: u16,
+        timeout_secs: u64,
+        use_tls: bool,
+        insecure_tls: bool,
+    ) -> io::Result<Self> {
         let addr_str = format!("{host}:{port}");
         let addr = addr_str
             .to_socket_addrs()?
@@ -22,9 +61,24 @@ impl RouterOsClient {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid host address"))?;
 
         let timeout = Duration::from_secs(timeout_secs);
-        let stream = TcpStream::connect_timeout(&addr, timeout)?;
-        stream.set_read_timeout(Some(timeout))?;
-        stream.set_write_timeout(Some(timeout))?;
+        let tcp = TcpStream::connect_timeout(&addr, timeout)?;
+        tcp.set_read_timeout(Some(timeout))?;
+        tcp.set_write_timeout(Some(timeout))?;
+
+        let stream = if use_tls {
+            let connector = TlsConnector::builder()
+                .danger_accept_invalid_certs(insecure_tls)
+                .danger_accept_invalid_hostnames(insecure_tls)
+                .build()
+                .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("TLS init error: {e}")))?;
+            let tls_stream = connector
+                .connect(host, tcp)
+                .map_err(|e| io::Error::new(io::ErrorKind::ConnectionRefused, format!("TLS handshake failed: {e}")))?;
+            ApiStream::Tls(tls_stream)
+        } else {
+            ApiStream::Plain(tcp)
+        };
+
         Ok(Self { stream })
     }
 
@@ -35,7 +89,10 @@ impl RouterOsClient {
             format!("=password={password}"),
         ];
         let responses = self.execute(&words)?;
-        if let Some(trap) = responses.iter().find(|s| s.reply == "!trap" || s.reply == "!fatal") {
+        if let Some(trap) = responses
+            .iter()
+            .find(|s| s.reply == "!trap" || s.reply == "!fatal")
+        {
             let msg = trap
                 .attrs
                 .get("message")
@@ -43,16 +100,37 @@ impl RouterOsClient {
                 .unwrap_or_else(|| "Authentication failed".to_string());
             return Err(msg);
         }
+
         if let Some(done) = responses.iter().find(|s| s.reply == "!done") {
-            if done.attrs.contains_key("ret") {
-                return Err(
-                    "RouterOS requested legacy pre-6.43 MD5 challenge login, which is unsupported in std-only mode. Upgrade RouterOS >= 6.43 or enable plaintext API login."
-                        .to_string(),
-                );
+            if let Some(challenge_hex) = done.attrs.get("ret") {
+                return self.login_legacy_md5(username, password, challenge_hex);
             }
             return Ok(());
         }
         Err("Unexpected login response from RouterOS".to_string())
+    }
+
+    fn login_legacy_md5(
+        &mut self,
+        username: &str,
+        password: &str,
+        challenge_hex: &str,
+    ) -> Result<(), String> {
+        let challenge = decode_hex(challenge_hex)?;
+        let mut payload = Vec::with_capacity(1 + password.len() + challenge.len());
+        payload.push(0x00);
+        payload.extend_from_slice(password.as_bytes());
+        payload.extend_from_slice(&challenge);
+        let response_hex = md5_hex(&payload);
+
+        let words = vec![
+            "/login".to_string(),
+            format!("=name={username}"),
+            format!("=response=00{response_hex}"),
+        ];
+        let responses = self.execute(&words)?;
+        check_trap(&responses)?;
+        Ok(())
     }
 
     pub fn find_user_id(&mut self, target_username: &str) -> Result<String, String> {
@@ -72,6 +150,17 @@ impl RouterOsClient {
             }
         }
         Err(format!("User '{target_username}' not found on MikroTik"))
+    }
+
+    pub fn check_file_exists(&mut self, file_name: &str) -> Result<bool, String> {
+        let words = vec![
+            "/file/print".to_string(),
+            format!("?name={file_name}"),
+            "=.proplist=.id,name".to_string(),
+        ];
+        let responses = self.execute(&words)?;
+        check_trap(&responses)?;
+        Ok(responses.iter().any(|s| s.reply == "!re"))
     }
 
     pub fn reset_user_password(
@@ -100,6 +189,39 @@ impl RouterOsClient {
         Ok(())
     }
 
+    pub fn export_rsc(&mut self, remote_name: &str) -> Result<String, String> {
+        let words = vec![
+            "/export".to_string(),
+            format!("=file={remote_name}"),
+        ];
+        let responses = self.execute(&words)?;
+        check_trap(&responses)?;
+
+        // Fetch exported file content via /file/print =.proplist=contents
+        let file_name = if remote_name.ends_with(".rsc") {
+            remote_name.to_string()
+        } else {
+            format!("{remote_name}.rsc")
+        };
+        let fetch_words = vec![
+            "/file/print".to_string(),
+            format!("?name={file_name}"),
+            "=.proplist=name,contents".to_string(),
+        ];
+        let fetch_resp = self.execute(&fetch_words)?;
+        check_trap(&fetch_resp)?;
+        for s in fetch_resp {
+            if s.reply == "!re" {
+                if let Some(contents) = s.attrs.get("contents") {
+                    return Ok(contents.clone());
+                }
+            }
+        }
+        Err(format!(
+            "Export '{file_name}' created on router, but file contents exceeded API inline size or were unavailable."
+        ))
+    }
+
     pub fn reset_configuration(
         &mut self,
         no_defaults: bool,
@@ -117,7 +239,6 @@ impl RouterOsClient {
             words.push(format!("=run-after-reset={script}"));
         }
 
-        // RouterOS may drop the TCP connection immediately while rebooting to reset.
         match self.execute(&words) {
             Ok(responses) => check_trap(&responses),
             Err(e) if e.contains("UnexpectedEof") || e.contains("connection") => Ok(()),
@@ -171,6 +292,28 @@ impl RouterOsClient {
         }
         Ok(words)
     }
+}
+
+pub fn wait_until_online(host: &str, port: u16, max_wait_secs: u64) -> Result<u64, String> {
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(max_wait_secs);
+    // Give router a brief moment to actually drop offline for reboot
+    thread::sleep(Duration::from_secs(3));
+
+    while Instant::now() < deadline {
+        let addr_str = format!("{host}:{port}");
+        if let Ok(mut addrs) = addr_str.to_socket_addrs() {
+            if let Some(addr) = addrs.next() {
+                if TcpStream::connect_timeout(&addr, Duration::from_secs(2)).is_ok() {
+                    return Ok(start.elapsed().as_secs());
+                }
+            }
+        }
+        thread::sleep(Duration::from_secs(2));
+    }
+    Err(format!(
+        "Timeout: {host}:{port} tidak kembali online dalam {max_wait_secs} detik"
+    ))
 }
 
 fn yes_no(val: bool) -> &'static str {

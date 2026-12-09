@@ -9,11 +9,41 @@ Pure Rust (`std`-only, zero external dependencies) CLI tool untuk mereset kata s
 - `reset-all`: Reset password user, reset konfigurasi RouterOS, dan hapus file konfigurasi lokal.
 - `save-local` / `clear-local`: Simpan atau hapus file konfigurasi lokal (`mikrotik-reset.local.conf`).
 
-## Build
+## Cara Install dari Awal
+
+### 1. Install Rust & Cargo
+Pastikan `git` dan toolchain Rust (`rustc` & `cargo`) sudah terpasang:
+- Unduh dan jalankan installer resmi dari [https://rustup.rs](https://rustup.rs) (atau via terminal Linux/macOS):
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+```
+- Muat ulang environment shell, lalu pastikan terpasang:
+```bash
+rustc --version
+cargo --version
+```
+
+### 2. Clone Repository
+```bash
+git clone https://github.com/kevinvyn1/mikrotik-reset-cli.git
+cd mikrotik-reset-cli
+```
+
+### 3. Build & Install
+Install langsung ke Cargo bin (`~/.cargo/bin`) agar bisa dipanggil dari mana saja:
+```bash
+cargo install --path .
+```
+Atau build manual saja:
 ```bash
 cargo build --release
 ```
-Binary hasil build berada di `target/release/mikrotik-reset` (atau `mikrotik-reset.exe` di Windows).
+Binary hasil build manual berada di `target/release/mikrotik-reset`.
+
+### 4. Verifikasi
+```bash
+mikrotik-reset --help
+```
 
 ## Contoh Penggunaan
 

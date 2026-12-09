@@ -172,18 +172,34 @@ impl RouterOsClient {
     }
 
     pub fn list_ip_addresses(&mut self) -> Result<Vec<String>, String> {
-        let w = vec![
-            "/ip/address/print".to_string(),
-            "=.proplist=address".to_string(),
-        ];
+        self.collect_prop("/ip/address/print", "address")
+    }
+
+    pub fn list_arp_ips(&mut self) -> Result<Vec<String>, String> {
+        self.collect_prop("/ip/arp/print", "address")
+    }
+
+    pub fn list_dhcp_lease_ips(&mut self) -> Result<Vec<String>, String> {
+        self.collect_prop("/ip/dhcp-server/lease/print", "address")
+    }
+
+    pub fn list_route_subnets(&mut self) -> Result<Vec<String>, String> {
+        let mut out = self.collect_prop("/ip/route/print", "dst-address")?;
+        let gws = self.collect_prop("/ip/route/print", "gateway")?;
+        out.extend(gws);
+        Ok(out)
+    }
+
+    fn collect_prop(&mut self, cmd: &str, prop: &str) -> Result<Vec<String>, String> {
+        let w = vec![cmd.to_string(), format!("=.proplist={prop}")];
         let r = self.execute(&w)?;
         chk_trap(&r)?;
         let mut out = Vec::new();
         for x in r {
             if x.reply == "!re" {
-                if let Some(a) = x.attrs.get("address") {
-                    if !a.is_empty() && !a.contains(':') {
-                        out.push(a.clone());
+                if let Some(v) = x.attrs.get(prop) {
+                    if !v.is_empty() && !v.contains(':') {
+                        out.push(v.clone());
                     }
                 }
             }

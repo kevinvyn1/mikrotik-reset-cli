@@ -1,4 +1,4 @@
-use crate::discovery::discover_local_mikrotiks;
+use crate::discovery::{discover_detailed, discover_local_mikrotiks};
 use crate::local_config::{load_local_config, reset_local_config, save_local_config, LocalConfig};
 use crate::routeros_api::{wait_until_online, RouterOsClient};
 use std::io::{self, Write};
@@ -157,14 +157,14 @@ pub fn run_interactive_ui(cp: &Path, pr: &str, ek: Option<&str>) -> Result<(), S
             }
             "6" => {
                 let (h, pt, tls, u, pw) = ask_conn(dh, du, dt, cfg.port)?;
-                println!("Memindai semua jaringan MikroTik lokal (termasuk yang tidak muncul di Winbox)...");
-                let hs = discover_local_mikrotiks(&h, pt, 10, tls, tls, &u, &pw);
-                if hs.is_empty() {
+                println!("Memindai semua port, switch & subnet lokal...");
+                let ds = discover_detailed(&h, pt, 10, tls, tls, &u, &pw);
+                if ds.is_empty() {
                     println!("Tidak ada MikroTik lokal yang terdeteksi.");
                 } else {
-                    println!("Ditemukan {} MikroTik lokal:", hs.len());
-                    for ip in &hs {
-                        println!(" - {ip}:{pt}");
+                    println!("Ditemukan {} MikroTik lokal:", ds.len());
+                    for d in &ds {
+                        println!(" - {}", d.label());
                     }
                 }
             }

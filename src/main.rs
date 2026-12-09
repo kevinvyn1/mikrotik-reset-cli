@@ -6,7 +6,7 @@ mod routeros_api;
 mod ui;
 
 use audit_log::write_audit_log;
-use discovery::discover_local_mikrotiks;
+use discovery::{discover_detailed, discover_local_mikrotiks, FoundDevice};
 use local_config::{
     default_config_path, load_local_config, reset_local_config, save_local_config, LocalConfig,
 };
@@ -273,14 +273,14 @@ fn run() -> Result<(), String> {
         "ui" => ui::run_interactive_ui(&a.cp, &a.pr, a.ek.as_deref()),
         "scan" => {
             let lp = get_pw(&a)?;
-            println!("Memindai semua jaringan MikroTik lokal (MNDP + neighbor + port API)...");
-            let hs = discover_local_mikrotiks(&dh, pt, a.to, tls, a.ins, &u, &lp);
-            if hs.is_empty() {
+            println!("Memindai semua port, switch & subnet lokal (MNDP + ARP + DHCP + Route + Port Scan)...");
+            let ds = discover_detailed(&dh, pt, a.to, tls, a.ins, &u, &lp);
+            if ds.is_empty() {
                 println!("Tidak ada MikroTik lokal yang terdeteksi.");
             } else {
-                println!("Ditemukan {} MikroTik lokal:", hs.len());
-                for ip in &hs {
-                    println!(" - {ip}:{pt}");
+                println!("Ditemukan {} MikroTik lokal:", ds.len());
+                for d in &ds {
+                    println!(" - {}", d.label());
                 }
             }
             Ok(())
@@ -309,13 +309,19 @@ fn run() -> Result<(), String> {
         }
         "reset-password" | "reset-config" | "reset-all" => {
             let lp = get_pw(&a)?;
-            let hs = if a.cmd == "reset-all" && a.hf.is_none() {
-                println!("Mencari semua jaringan MikroTik lokal yang terhubung...");
-                let f = discover_local_mikrotiks(&dh, pt, a.to, tls, a.ins, &u, &lp);
-                println!("Ditemukan {} perangkat: {}", f.len(), f.join(", "));
-                f
+            let (hs, dev_map): (Vec<String>, Vec<FoundDevice>) = if a.cmd == "reset-all" && a.hf.is_none() {
+                println!("Mencari semua jaringan MikroTik lokal (termasuk lintas port/switch)...");
+                let ds = discover_detailed(&dh, pt, a.to, tls, a.ins, &u, &lp);
+                for d in &ds {
+                    if !d.api && !d.tls && d.winbox {
+                        println!("[INFO] {} terdeteksi (Winbox:8291) tapi API (8728/8729) mati", d.ip);
+                    }
+                }
+                let ips: Vec<String> = ds.iter().filter(|d| d.api || d.tls).map(|d| d.ip.clone()).collect();
+                println!("Ditemukan {} perangkat siap reset: {}", ips.len(), ips.join(", "));
+                (ips, ds)
             } else {
-                get_hosts(&a, &dh)?
+                (get_hosts(&a, &dh)?, Vec::new())
             };
             let np = a.np.clone().or_else(|| env::var("MIKROTIK_NEW_PASSWORD").ok());
 
@@ -343,14 +349,25 @@ fn run() -> Result<(), String> {
 
             let mut fail = 0usize;
             for h in &hs {
-                match exec_host(&a, h, pt, tls, &u, &lp, np.as_deref()) {
+                let (ep, et) = if let Some(d) = dev_map.iter().find(|x| &x.ip == h) {
+                    if d.api && !tls {
+                        (8728, false)
+                    } else if d.tls {
+                        (8729, true)
+                    } else {
+                        (pt, tls)
+                    }
+                } else {
+                    (pt, tls)
+                };
+                match exec_host(&a, h, ep, et, &u, &lp, np.as_deref()) {
                     Ok(dt) => {
                         println!("[OK] {h}: {dt}");
-                        log_ev(&a, h, pt, tls, a.tu.as_deref().or(Some(&u)), "ok", &dt);
+                        log_ev(&a, h, ep, et, a.tu.as_deref().or(Some(&u)), "ok", &dt);
                     }
                     Err(e) => {
                         eprintln!("[ERROR] {h}: {e}");
-                        log_ev(&a, h, pt, tls, a.tu.as_deref().or(Some(&u)), "error", &e);
+                        log_ev(&a, h, ep, et, a.tu.as_deref().or(Some(&u)), "error", &e);
                         fail += 1;
                     }
                 }

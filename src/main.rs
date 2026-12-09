@@ -1,5 +1,6 @@
 mod audit_log;
 mod discovery;
+mod gui;
 mod local_config;
 mod md5;
 mod routeros_api;
@@ -270,7 +271,8 @@ fn run() -> Result<(), String> {
     let u = a.u.clone().or(cfg.user).unwrap_or_else(|| "admin".to_string());
 
     match a.cmd.as_str() {
-        "ui" => ui::run_interactive_ui(&a.cp, &a.pr, a.ek.as_deref()),
+        "ui" => gui::run_gui(&a.cp, &a.pr, a.ek.as_deref()),
+        "tui" => ui::run_interactive_ui(&a.cp, &a.pr, a.ek.as_deref()),
         "scan" => {
             let lp = get_pw(&a)?;
             println!("Memindai semua port, switch & subnet lokal (MNDP + ARP + DHCP + Route + Port Scan)...");

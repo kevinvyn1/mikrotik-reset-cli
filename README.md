@@ -40,6 +40,7 @@ cargo install --path .
 
 | Fitur | Keterangan |
 | --- | --- |
+| **Desktop GUI (`egui`)** | Klik `.exe` atau jalankan `mikrotik-reset` untuk membuka jendela GUI abu gelap & putih tanpa stroke. |
 | **Quick Setup** | Auto-setup cepat: deteksi port WAN/LAN, pasang DHCP Client, Bridge LAN + DHCP Server dinamis, DNS, NAT Masquerade, dan ping test internet. |
 | **Custom Setup** | Atur per-port IP (Statis / Dinamis + DHCP Server), Setup Hotspot, Password, DNS & NAT, Reset Config, dan Profil Lokal. |
 | **Scan All** | Cari semua MikroTik lintas port & switch (`8728`/`8729`/`8291`), lalu langsung **Reset All** (2x konfirmasi) atau **Reset Salah Satu**. |

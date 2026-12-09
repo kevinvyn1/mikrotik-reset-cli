@@ -128,56 +128,6 @@ struct App {
     tx: Sender<Msg>,
 }
 
-fn handle_window_resize(ctx: &egui::Context, r: Rect) {
-    let m = 7.0;
-    let pos = ctx.input(|i| i.pointer.hover_pos());
-    let down = ctx.input(|i| i.pointer.primary_pressed());
-    if let Some(p) = pos {
-        let left = (p.x - r.left()).abs() < m;
-        let right = (r.right() - p.x).abs() < m;
-        let top = (p.y - r.top()).abs() < m;
-        let bot = (r.bottom() - p.y).abs() < m;
-        let dir = match (left, right, top, bot) {
-            (true, false, true, false) => Some((egui::ResizeDirection::NorthWest, egui::CursorIcon::ResizeNwSe)),
-            (false, true, true, false) => Some((egui::ResizeDirection::NorthEast, egui::CursorIcon::ResizeNeSw)),
-            (true, false, false, true) => Some((egui::ResizeDirection::SouthWest, egui::CursorIcon::ResizeNeSw)),
-            (false, true, false, true) => Some((egui::ResizeDirection::SouthEast, egui::CursorIcon::ResizeNwSe)),
-            (true, false, false, false) => Some((egui::ResizeDirection::West, egui::CursorIcon::ResizeHorizontal)),
-            (false, true, false, false) => Some((egui::ResizeDirection::East, egui::CursorIcon::ResizeHorizontal)),
-            (false, false, true, false) => Some((egui::ResizeDirection::North, egui::CursorIcon::ResizeVertical)),
-            (false, false, false, true) => Some((egui::ResizeDirection::South, egui::CursorIcon::ResizeVertical)),
-            _ => None,
-        };
-        if let Some((d, cur)) = dir {
-            ctx.set_cursor_icon(cur);
-            if down {
-                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(d));
-            }
-        }
-    }
-}
-
-fn win_ctrl_btn(ui: &mut egui::Ui, kind: u8, pal: &Palette) -> bool {
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(26.0, 22.0), Sense::click());
-    let bg = if resp.hovered() { pal.btn_h } else { pal.card };
-    ui.painter().rect_filled(r, Rounding::same(6.0), bg);
-    let c = r.center();
-    let st = Stroke::new(1.4, pal.white);
-    match kind {
-        0 => {
-            ui.painter().line_segment([Pos2::new(c.x - 4.5, c.y), Pos2::new(c.x + 4.5, c.y)], st);
-        }
-        1 => {
-            ui.painter().rect_stroke(Rect::from_center_size(c, Vec2::splat(8.0)), Rounding::same(1.5), st);
-        }
-        _ => {
-            ui.painter().line_segment([Pos2::new(c.x - 4.0, c.y - 4.0), Pos2::new(c.x + 4.0, c.y + 4.0)], st);
-            ui.painter().line_segment([Pos2::new(c.x + 4.0, c.y - 4.0), Pos2::new(c.x - 4.0, c.y + 4.0)], st);
-        }
-    }
-    resp.clicked()
-}
-
 impl App {
     fn new(cp: PathBuf, pr: String, ek: String) -> Self {
         let cfg = load_local_config(&cp, &pr, if ek.is_empty() { None } else { Some(&ek) })

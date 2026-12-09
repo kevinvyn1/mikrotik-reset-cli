@@ -2,6 +2,7 @@ mod audit_log;
 mod local_config;
 mod md5;
 mod routeros_api;
+mod ui;
 
 use audit_log::write_audit_log;
 use local_config::{
@@ -17,48 +18,43 @@ use std::process;
 fn print_help() {
     println!(
         "\
-mikrotik-reset - Rust CLI untuk reset kata sandi & konfigurasi lokal MikroTik RouterOS
+mikrotik-reset - Reset password & config MikroTik RouterOS (satset CLI + UI)
 
-USAGE:
-  mikrotik-reset <SUBCOMMAND> [OPTIONS]
+QUICK START:
+  mikrotik-reset                      Buka menu UI interaktif (tinggal pilih & Enter)
+  mikrotik-reset reset-password --host 192.168.88.1 --user admin --new-password baru
+  mikrotik-reset reset-config   --host 192.168.88.1 --user admin --keep-users --yes
+  mikrotik-reset reset-all      --host 192.168.88.1 --user admin --new-password baru --yes
 
 SUBCOMMANDS:
-  reset-password   Reset password user di MikroTik RouterOS via API
-  reset-config     Reset konfigurasi RouterOS (/system/reset-configuration)
-  reset-all        Reset password user + reset konfigurasi RouterOS + hapus config lokal
-  save-local       Simpan host/port/user/tls ke profil konfigurasi lokal
-  clear-local      Hapus file konfigurasi lokal
+  ui               Buka menu UI interaktif (default jika tanpa argumen)
+  reset-password   Reset password user MikroTik
+  reset-config     Reset konfigurasi MikroTik (/system/reset-configuration)
+  reset-all        Reset password + config MikroTik + hapus config lokal
+  save-local       Simpan profil lokal
+  clear-local      Hapus profil lokal
 
-COMMON OPTIONS:
-  --host <IP/HOST>         Alamat IP/hostname MikroTik (default dari config lokal / 192.168.88.1)
-  --hosts-file <PATH>      File berisi daftar host/IP (satu per baris) untuk mode batch
-  --port <PORT>            Port RouterOS API (default: 8728, atau 8729 jika --tls aktif)
-  --tls                    Gunakan API-SSL (TLS)
-  --insecure               Terima sertifikat TLS self-signed (umum pada MikroTik)
-  --user <USERNAME>        Username login API (default: admin)
-  --password <PASSWORD>    Password login API (alternatif aman: MIKROTIK_PASSWORD atau --password-stdin)
-  --password-stdin         Baca password login API dari stdin
-  --timeout <SECS>         Timeout koneksi TCP dalam detik (default: 10)
-  --config <PATH>          Path file konfigurasi lokal (default: mikrotik-reset.local.conf)
-  --profile <NAME>         Nama profil di file konfigurasi lokal (default: default)
-  --encrypt-key <KEY>      Kunci enkripsi/dekripsi file konfigurasi lokal
-  --log-file <PATH>        Simpan audit log JSONL ke file ini
-  --dry-run                Simulasi & validasi koneksi/user/script tanpa mengeksekusi reset
-  -h, --help               Tampilkan bantuan ini
-
-RESET-PASSWORD OPTIONS:
-  --target-user <USER>     User MikroTik yang passwordnya akan di-reset (default: sama dengan --user)
+OPSI UTAMA:
+  --host <IP>              IP/host MikroTik (default: 192.168.88.1)
+  --hosts-file <PATH>      Batch banyak router dari file
+  --port <PORT>            Port API (default: 8728 / 8729 jika --tls)
+  --tls / --insecure       Aktifkan API-SSL & terima cert self-signed
+  --user <USER>            Username login (default: admin)
+  --password <PASS>        Password login (atau env MIKROTIK_PASSWORD / --password-stdin)
+  --target-user <USER>     User target reset password (default: --user)
   --new-password <PASS>    Password baru (atau env MIKROTIK_NEW_PASSWORD)
-
-RESET-CONFIG OPTIONS:
-  --no-defaults            Reset tanpa konfigurasi default MikroTik
-  --keep-users             Pertahankan daftar user & password saat reset konfigurasi
-  --skip-backup            Lewati backup otomatis oleh RouterOS saat reset
-  --backup-name <NAME>     Simpan backup biner (/system/backup/save) sebelum reset
-  --export-rsc <PATH>      Export konfigurasi teks (/export) ke file lokal sebelum reset
-  --run-after-reset <FILE> Script .rsc yang dijalankan setelah reset
-  --wait-online [SECS]     Tunggu router kembali online setelah reboot (default 120s jika dipakai)
-  --yes                    Konfirmasi langsung tanpa prompt interaktif
+  --no-defaults            Reset tanpa default config
+  --keep-users             Pertahankan user saat reset config
+  --backup-name <NAME>     Backup biner sebelum reset
+  --export-rsc <PATH>      Export .rsc sebelum reset
+  --run-after-reset <FILE> Script .rsc setelah reset
+  --wait-online [SECS]     Tunggu router online lagi setelah reboot
+  --profile <NAME>         Nama profil lokal (default: default)
+  --encrypt-key <KEY>      Kunci enkripsi config lokal
+  --log-file <PATH>        Simpan audit log JSONL
+  --dry-run                Cek koneksi/user/script tanpa eksekusi
+  --yes                    Langsung eksekusi tanpa konfirmasi
+  -h, --help               Tampilkan bantuan singkat ini
 "
     );
 }
@@ -98,11 +94,9 @@ fn parse_args() -> Result<CliArgs, String> {
             print_help();
             process::exit(0);
         }
+        Some(cmd) if cmd == "--ui" => "ui".to_string(),
         Some(cmd) => cmd,
-        None => {
-            print_help();
-            process::exit(1);
-        }
+        None => "ui".to_string(),
     };
 
     let mut parsed = CliArgs {
@@ -298,6 +292,13 @@ fn run() -> Result<(), String> {
         .unwrap_or_else(|| "admin".to_string());
 
     match cli.subcommand.as_str() {
+        "ui" => {
+            return ui::run_interactive_ui(
+                &cli.config_path,
+                &cli.profile,
+                cli.encrypt_key.as_deref(),
+            );
+        }
         "save-local" => {
             let cfg = LocalConfig {
                 host: Some(default_host.clone()),
